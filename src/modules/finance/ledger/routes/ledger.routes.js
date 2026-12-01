@@ -9,11 +9,19 @@ import validate from "../../../../middlewares/validate.middleware.js";
 import {
   getLedger,
   recalculateLedger,
+  getPyramidTypes,
+  getPyramidGroupsByNature,
+  getPyramidGroupAccounts,
 } from "../controllers/ledger.controller.js";
 
 import {
   getLedgerQuerySchema,
   recalculateLedgerSchema,
+  pyramidNatureParamSchema,
+  pyramidGroupIdParamSchema,
+  pyramidTypesQuerySchema,
+  pyramidGroupsQuerySchema,
+  pyramidGroupAccountsQuerySchema,
 } from "../validations/ledger.validation.js";
 
 const router = Router();
@@ -26,6 +34,23 @@ router.use(requireMethodWorkAccess({ minLevel: "company" }));
 
 // Routes
 router.get("/", validate(getLedgerQuerySchema, "query"), getLedger);
+router.get(
+  "/pyramid/types",
+  validate(pyramidTypesQuerySchema, "query"),
+  getPyramidTypes
+);
+router.get(
+  "/pyramid/types/:nature/groups",
+  validate(pyramidNatureParamSchema, "params"),
+  validate(pyramidGroupsQuerySchema, "query"),
+  getPyramidGroupsByNature
+);
+router.get(
+  "/pyramid/groups/:accountGroupId/accounts",
+  validate(pyramidGroupIdParamSchema, "params"),
+  validate(pyramidGroupAccountsQuerySchema, "query"),
+  getPyramidGroupAccounts
+);
 router.post(
   "/recalculate",
   validate(recalculateLedgerSchema),
