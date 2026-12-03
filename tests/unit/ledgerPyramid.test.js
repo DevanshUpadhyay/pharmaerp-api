@@ -495,4 +495,117 @@ describe("Pyramid General Ledger - Service & Controller (Task 2)", () => {
       expect(res3.status).toHaveBeenCalledWith(200);
     });
   });
+
+  describe("All Accounts Directory (Flat General-Purpose Ledger)", () => {
+    it("should validate pyramidAllAccountsQuerySchema with default limit 10 and optional nature/search", () => {
+      expect(ledgerValidation.pyramidAllAccountsQuerySchema).toBeDefined();
+
+      const defaults = ledgerValidation.pyramidAllAccountsQuerySchema.validate({});
+      expect(defaults.error).toBeUndefined();
+      expect(defaults.value.page).toBe(1);
+      expect(defaults.value.limit).toBe(10);
+
+      const withFilters = ledgerValidation.pyramidAllAccountsQuerySchema.validate({
+        search: "Axis Bank",
+        nature: "asset",
+        balanceType: "DR",
+      });
+      expect(withFilters.error).toBeUndefined();
+      expect(withFilters.value.nature).toBe("ASSET");
+      expect(withFilters.value.balanceType).toBe("dr");
+
+      const badNature = ledgerValidation.pyramidAllAccountsQuerySchema.validate({
+        nature: "INVALID",
+      });
+      expect(badNature.error).toBeDefined();
+    });
+
+    it("getAllAccountsWithBalances should query across all groups with group-name search match and zero-activity support", async () => {
+      jest.spyOn(AccountGroup, "find").mockReturnValue(
+        buildChainableFindMock([{ _id: new mongoose.Types.ObjectId(childGroupId) }])
+      );
+      const aggSpy = jest.spyOn(Account, "aggregate").mockResolvedValue([
+        {
+          accounts: [
+            {
+              _id: "axis_1",
+              accountCode: "BNK-AXIS",
+              accountName: "Axis Bank Current",
+              accountNature: "ASSET",
+              accountCategory: "BANK",
+              accountGroupId: { _id: childGroupId, groupName: "Bank Accounts", nature: "ASSET" },
+              debitTotal: 0,
+              creditTotal: 0,
+              balance: 0,
+              balanceType: "dr",
+            },
+          ],
+          totalCount: [{ count: 1 }],
+          summary: [
+            {
+              totalAccounts: 1,
+              activeAccounts: 1,
+              totalDebit: 0,
+              totalCredit: 0,
+              drCount: 1,
+              crCount: 0,
+            },
+          ],
+        },
+      ]);
+
+      const res = await ledgerPyramidRepository.getAllAccountsWithBalances(
+        workspaceId,
+        null,
+        { search: "Bank", nature: "ALL" },
+        { page: 1, limit: 10 }
+      );
+
+      expect(aggSpy).toHaveBeenCalledTimes(1);
+      const matchStage = aggSpy.mock.calls[0][0][0].$match;
+      expect(matchStage.companyId).toBeUndefined();
+      expect(matchStage.$or.some((cond) => cond.accountGroupId?.$in?.length === 1)).toBe(true);
+      expect(res.accounts).toHaveLength(1);
+      expect(res.accounts[0].accountName).toBe("Axis Bank Current");
+      expect(res.limit).toBe(10);
+    });
+
+    it("ledgerPyramidService.getAllAccountsDirectory and controller handler should return paginated directory", async () => {
+      const repoSpy = jest.spyOn(ledgerPyramidRepository, "getAllAccountsWithBalances").mockResolvedValueOnce({
+        accounts: [{ _id: "a1", accountName: "Axis Bank", balance: 1500, balanceType: "dr" }],
+        total: 1,
+        page: 1,
+        limit: 10,
+        summary: { totalAccounts: 1, activeAccounts: 1, totalDebit: 1500, totalCredit: 0, drCount: 1, crCount: 0, netBalance: 1500, netBalanceType: "dr" },
+      });
+
+      const svcRes = await ledgerPyramidService.getAllAccountsDirectory(workspaceId, companyId, {
+        search: "Axis",
+        nature: "ALL",
+        page: 1,
+        limit: 10,
+      });
+
+      expect(repoSpy).toHaveBeenCalledWith(
+        workspaceId,
+        companyId,
+        expect.objectContaining({ search: "Axis", nature: undefined }),
+        expect.objectContaining({ page: 1, limit: 10 })
+      );
+      expect(svcRes.accounts).toHaveLength(1);
+
+      const res = {
+        status: jest.fn().mockReturnThis(),
+        json: jest.fn().mockReturnThis(),
+      };
+      jest.spyOn(ledgerPyramidService, "getAllAccountsDirectory").mockResolvedValueOnce(svcRes);
+
+      await ledgerController.getAllPyramidAccounts(
+        { workspaceId, companyId, query: { search: "Axis" } },
+        res,
+        jest.fn()
+      );
+      expect(res.status).toHaveBeenCalledWith(200);
+    });
+  });
 });

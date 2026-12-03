@@ -519,64 +519,48 @@ const getAllNatureGroupsForTree = async (workspaceId, companyId, nature) => {
   return AccountGroup.find(query).select("_id parentGroupId").lean();
 };
 
-const getAccountsByGroupWithBalances = async (
+const buildEmptyAccountsResult = (page = 1, limit = 10) => ({
+  accounts: [],
+  total: 0,
+  page,
+  limit,
+  summary: {
+    totalAccounts: 0,
+    activeAccounts: 0,
+    totalDebit: 0,
+    totalCredit: 0,
+    drCount: 0,
+    crCount: 0,
+    netBalance: 0,
+    netBalanceType: "dr",
+  },
+});
+
+const resolveMatchingGroupIds = async (workspaceId, companyId, searchRegex) => {
+  const groupQuery = {
+    workspaceId: new mongoose.Types.ObjectId(workspaceId),
+    isDeleted: false,
+    $or: [{ groupName: searchRegex }, { groupCode: searchRegex }],
+  };
+  if (companyId) {
+    groupQuery.companyId = new mongoose.Types.ObjectId(companyId);
+  }
+  const matched = await AccountGroup.find(groupQuery).select("_id");
+  return Array.isArray(matched) ? matched.map((g) => g._id).filter(Boolean) : [];
+};
+
+const queryAccountsWithBalances = async (
   workspaceId,
   companyId = null,
-  targetGroupIds = [],
+  baseMatch = {},
   filters = {},
   options = {},
+  defaultLimit = 20,
 ) => {
-  if (
-    !mongoose.Types.ObjectId.isValid(workspaceId) ||
-    (companyId && !mongoose.Types.ObjectId.isValid(companyId)) ||
-    !Array.isArray(targetGroupIds) ||
-    targetGroupIds.length === 0
-  ) {
-    return {
-      accounts: [],
-      total: 0,
-      page: 1,
-      limit: 20,
-      summary: {
-        totalAccounts: 0,
-        activeAccounts: 0,
-        totalDebit: 0,
-        totalCredit: 0,
-        drCount: 0,
-        crCount: 0,
-        netBalance: 0,
-        netBalanceType: "dr",
-      },
-    };
-  }
-
-  const groupObjectIds = targetGroupIds
-    .filter((id) => mongoose.Types.ObjectId.isValid(id))
-    .map((id) => new mongoose.Types.ObjectId(id));
-
-  if (groupObjectIds.length === 0) {
-    return {
-      accounts: [],
-      total: 0,
-      page: 1,
-      limit: 20,
-      summary: {
-        totalAccounts: 0,
-        activeAccounts: 0,
-        totalDebit: 0,
-        totalCredit: 0,
-        drCount: 0,
-        crCount: 0,
-        netBalance: 0,
-        netBalanceType: "dr",
-      },
-    };
-  }
-
   const matchQuery = {
     workspaceId: new mongoose.Types.ObjectId(workspaceId),
-    accountGroupId: groupObjectIds.length === 1 ? groupObjectIds[0] : { $in: groupObjectIds },
     isDeleted: false,
+    ...baseMatch,
   };
 
   if (companyId) {
@@ -587,7 +571,15 @@ const getAccountsByGroupWithBalances = async (
   }
   if (filters.search && String(filters.search).trim()) {
     const searchRegex = new RegExp(escapeRegex(filters.search), "i");
-    matchQuery.$or = [{ accountName: searchRegex }, { accountCode: searchRegex }];
+    const orClauses = [{ accountName: searchRegex }, { accountCode: searchRegex }];
+    if (!baseMatch.accountGroupId) {
+      orClauses.push({ accountCategory: searchRegex });
+      const matchedGroupIds = await resolveMatchingGroupIds(workspaceId, companyId, searchRegex);
+      if (matchedGroupIds.length > 0) {
+        orClauses.push({ accountGroupId: { $in: matchedGroupIds } });
+      }
+    }
+    matchQuery.$or = orClauses;
   }
 
   const excludedCashIds = await resolveExcludedBranchCashIds(
@@ -600,7 +592,7 @@ const getAccountsByGroupWithBalances = async (
   }
 
   const page = Math.max(1, parseInt(options.page, 10) || 1);
-  const limit = Math.min(100, Math.max(1, parseInt(options.limit, 10) || 20));
+  const limit = Math.min(100, Math.max(1, parseInt(options.limit, 10) || defaultLimit));
   const skip = (page - 1) * limit;
 
   const sortOrder = options.sortOrder === "desc" ? -1 : 1;
@@ -609,6 +601,8 @@ const getAccountsByGroupWithBalances = async (
     accountName: "accountName",
     code: "accountCode",
     accountCode: "accountCode",
+    groupName: "accountGroupId.groupName",
+    accountNature: "accountNature",
     balance: "balance",
     debitTotal: "debitTotal",
     creditTotal: "creditTotal",
@@ -725,6 +719,64 @@ const getAccountsByGroupWithBalances = async (
   };
 };
 
+const getAccountsByGroupWithBalances = async (
+  workspaceId,
+  companyId = null,
+  targetGroupIds = [],
+  filters = {},
+  options = {},
+) => {
+  if (
+    !mongoose.Types.ObjectId.isValid(workspaceId) ||
+    (companyId && !mongoose.Types.ObjectId.isValid(companyId)) ||
+    !Array.isArray(targetGroupIds) ||
+    targetGroupIds.length === 0
+  ) {
+    return buildEmptyAccountsResult(1, 20);
+  }
+
+  const groupObjectIds = targetGroupIds
+    .filter((id) => mongoose.Types.ObjectId.isValid(id))
+    .map((id) => new mongoose.Types.ObjectId(id));
+
+  if (groupObjectIds.length === 0) {
+    return buildEmptyAccountsResult(1, 20);
+  }
+
+  const baseMatch = {
+    accountGroupId: groupObjectIds.length === 1 ? groupObjectIds[0] : { $in: groupObjectIds },
+  };
+
+  return queryAccountsWithBalances(workspaceId, companyId, baseMatch, filters, options, 20);
+};
+
+const getAllAccountsWithBalances = async (
+  workspaceId,
+  companyId = null,
+  filters = {},
+  options = {},
+) => {
+  if (
+    !mongoose.Types.ObjectId.isValid(workspaceId) ||
+    (companyId && !mongoose.Types.ObjectId.isValid(companyId))
+  ) {
+    return buildEmptyAccountsResult(1, 10);
+  }
+
+  const baseMatch = {};
+  if (filters.nature && String(filters.nature).toUpperCase() !== "ALL") {
+    baseMatch.accountNature = String(filters.nature).toUpperCase();
+  }
+  if (filters.accountGroupId && mongoose.Types.ObjectId.isValid(filters.accountGroupId)) {
+    baseMatch.accountGroupId = new mongoose.Types.ObjectId(filters.accountGroupId);
+  }
+  if (filters.accountCategory && String(filters.accountCategory).toUpperCase() !== "ALL") {
+    baseMatch.accountCategory = String(filters.accountCategory).toUpperCase();
+  }
+
+  return queryAccountsWithBalances(workspaceId, companyId, baseMatch, filters, options, 10);
+};
+
 export default {
   getAccountTypesSummary,
   getGroupsByNatureWithSummary,
@@ -732,4 +784,5 @@ export default {
   getChildGroups,
   getAllNatureGroupsForTree,
   getAccountsByGroupWithBalances,
+  getAllAccountsWithBalances,
 };

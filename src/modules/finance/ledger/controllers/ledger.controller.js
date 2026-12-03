@@ -64,3 +64,15 @@ export const getPyramidGroupAccounts = asyncHandler(async (req, res) => {
     .status(200)
     .json(new ApiResponse(200, "Group accounts with balances fetched successfully", result));
 });
+
+export const getAllPyramidAccounts = asyncHandler(async (req, res) => {
+  const result = await ledgerPyramidService.getAllAccountsDirectory(
+    req.workspaceId,
+    req.companyId,
+    req.query
+  );
+
+  return res
+    .status(200)
+    .json(new ApiResponse(200, "All ledger accounts directory fetched successfully", result));
+});

@@ -12,6 +12,7 @@ import {
   getPyramidTypes,
   getPyramidGroupsByNature,
   getPyramidGroupAccounts,
+  getAllPyramidAccounts,
 } from "../controllers/ledger.controller.js";
 
 import {
@@ -22,6 +23,7 @@ import {
   pyramidTypesQuerySchema,
   pyramidGroupsQuerySchema,
   pyramidGroupAccountsQuerySchema,
+  pyramidAllAccountsQuerySchema,
 } from "../validations/ledger.validation.js";
 
 const router = Router();
@@ -34,6 +36,11 @@ router.use(requireMethodWorkAccess({ minLevel: "company" }));
 
 // Routes
 router.get("/", validate(getLedgerQuerySchema, "query"), getLedger);
+router.get(
+  "/pyramid/accounts",
+  validate(pyramidAllAccountsQuerySchema, "query"),
+  getAllPyramidAccounts
+);
 router.get(
   "/pyramid/types",
   validate(pyramidTypesQuerySchema, "query"),

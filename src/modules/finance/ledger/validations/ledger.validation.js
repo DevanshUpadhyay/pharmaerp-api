@@ -65,6 +65,33 @@ export const pyramidGroupAccountsQuerySchema = Joi.object({
   limit: Joi.number().integer().min(1).max(100).default(20).optional(),
 }).unknown(true);
 
+export const pyramidAllAccountsQuerySchema = Joi.object({
+  search: Joi.string().trim().allow("").optional(),
+  nature: Joi.string()
+    .trim()
+    .uppercase()
+    .valid(...NATURE_VALUES, "ALL", "")
+    .optional(),
+  accountGroupId: objectId.allow(null, "", "all").optional(),
+  accountCategory: Joi.string().trim().uppercase().allow("", "ALL").optional(),
+  status: Joi.string()
+    .trim()
+    .lowercase()
+    .valid(...Object.values(ACCOUNT_GROUP_STATUS), "all", "")
+    .optional(),
+  balanceType: Joi.string()
+    .trim()
+    .lowercase()
+    .valid("dr", "cr", "all", "")
+    .optional(),
+  sortBy: Joi.string().trim().allow("").optional(),
+  sortOrder: Joi.string().trim().lowercase().valid("asc", "desc", "").optional(),
+  companyId: objectId.allow(null, "", "all").optional(),
+  branchId: objectId.allow(null, "").optional(),
+  page: Joi.number().integer().min(1).default(1).optional(),
+  limit: Joi.number().integer().min(1).max(100).default(10).optional(),
+}).unknown(true);
+
 export const getLedgerQuerySchema = Joi.object({
   accountId: objectId.optional(),
   search: Joi.string().trim().allow("").optional(),

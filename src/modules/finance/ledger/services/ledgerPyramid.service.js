@@ -237,8 +237,50 @@ const getPyramidGroupAccounts = async (
   };
 };
 
+const getAllAccountsDirectory = async (workspaceId, companyId = null, query = {}) => {
+  const scopedCompanyId = resolveCompanyScope(companyId, query);
+  const rawNature = query?.nature ? String(query.nature).trim().toUpperCase() : "";
+  const normalizedNature =
+    rawNature && rawNature !== "ALL" && VALID_NATURES.has(rawNature)
+      ? rawNature
+      : undefined;
+
+  const rawCategory = query?.accountCategory
+    ? String(query.accountCategory).trim().toUpperCase()
+    : "";
+  const normalizedCategory =
+    rawCategory && rawCategory !== "ALL" ? rawCategory : undefined;
+
+  const rawGroupId = query?.accountGroupId ? String(query.accountGroupId).trim() : "";
+  const normalizedGroupId = rawGroupId && rawGroupId !== "all" ? rawGroupId : undefined;
+
+  const filters = {
+    search: query?.search,
+    nature: normalizedNature,
+    accountGroupId: normalizedGroupId,
+    accountCategory: normalizedCategory,
+    status: query?.status,
+    balanceType: query?.balanceType,
+    branchId: query?.branchId,
+  };
+  const options = {
+    page: Math.max(1, parseInt(query?.page, 10) || 1),
+    limit: Math.min(100, Math.max(1, parseInt(query?.limit, 10) || 10)),
+    sortBy: query?.sortBy,
+    sortOrder: query?.sortOrder,
+  };
+
+  return ledgerPyramidRepository.getAllAccountsWithBalances(
+    workspaceId,
+    scopedCompanyId,
+    filters,
+    options,
+  );
+};
+
 export default {
   getPyramidTypes,
   getPyramidGroupsByNature,
   getPyramidGroupAccounts,
+  getAllAccountsDirectory,
 };
