@@ -139,45 +139,42 @@ export const issueCreditNote = async (data, options = {}) => {
           resolvedUserId
         );
 
-        const { ensurePurchaseAccounts } = await import(
+        const { ensurePurchaseAccounts, buildPurchaseReturnJournalLines } = await import(
           "../../../catalog/purchase-returns/services/purchaseReturn.service.js"
         );
-        const { cogsAccount: purchaseAccount, taxAccount } = await ensurePurchaseAccounts(
+        const { default: inventoryAccountingService } = await import(
+          "../../../finance/inventory-accounting/inventoryAccounting.service.js"
+        );
+        const { inventoryAccount, cogsAccount, taxAccount } = await ensurePurchaseAccounts(
           resolvedWorkspaceId,
           resolvedCompanyId,
-          resolvedUserId
+          resolvedUserId,
+          session ? { session } : {}
         );
+        const stockAccount = inventoryAccount || cogsAccount;
 
-        if (supplierAccountId && purchaseAccount) {
-          const lines = [
-            {
-              accountId: supplierAccountId.toString(),
-              debit: finalTotal,
-              credit: 0,
-              narration: `Credit Note #${creditNoteNo} to ${supplier.businessName || supplier.name || "Supplier"}`,
-            },
-            {
-              accountId: purchaseAccount._id.toString(),
-              debit: 0,
-              credit: Number(subtotal) || finalTotal,
-              narration: `Credit Note reversal #${creditNoteNo}`,
-            },
-          ];
+        if (supplierAccountId && stockAccount) {
+          const { totalCost: bookCost } = await inventoryAccountingService.computeSaleItemsCogs(
+            Array.isArray(items) ? items : [],
+            branchId,
+            resolvedWorkspaceId,
+            session ? { session } : {}
+          );
 
-          if (taxAccount && Number(tax) > 0) {
-            lines.push({
-              accountId: taxAccount._id.toString(),
-              debit: 0,
-              credit: Number(tax),
-              narration: `ITC Reversal for Credit Note #${creditNoteNo}`,
-            });
-          }
-
-          const totDebit = lines.reduce((acc, l) => acc + l.debit, 0);
-          const totCredit = lines.reduce((acc, l) => acc + l.credit, 0);
-          if (Math.abs(totDebit - totCredit) > 0.0001) {
-            lines[1].credit += totDebit - totCredit;
-          }
+          const lines = buildPurchaseReturnJournalLines({
+            supplierAccountId,
+            stockAccount,
+            cogsAccount,
+            taxAccount,
+            grandTotal: finalTotal,
+            taxableSubtotal: Number(subtotal) || finalTotal,
+            totalGst: Number(tax) || 0,
+            bookCost,
+            supplierNarration: `Credit Note #${creditNoteNo} to ${supplier.businessName || supplier.name || "Supplier"}`,
+            returnNarration: `Credit Note Medicine Stock reversal #${creditNoteNo}`,
+            gstNarration: `ITC Reversal for Credit Note #${creditNoteNo}`,
+            varianceNarration: `Credit Note cost variance #${creditNoteNo}`,
+          });
 
           const { default: journalVoucherService } = await import(
             "../../../finance/journal-vouchers/services/journalVoucher.service.js"
@@ -204,7 +201,7 @@ export const issueCreditNote = async (data, options = {}) => {
             session ? { session } : {}
           );
 
-          if (createdJV?._id) {
+          if (createdJV?._id && createdJV.status !== VOUCHER_STATUS.POSTED) {
             const { default: journalPostingService } = await import(
               "../../../finance/journal-vouchers/services/journalPosting.service.js"
             );
@@ -222,12 +219,28 @@ export const issueCreditNote = async (data, options = {}) => {
       console.error("Failed to post journal voucher for supplier credit note:", suppJvErr);
     }
   } else if (customerId) {
-    // Atomically increment customer's creditNoteBalance
-    await Customer.findByIdAndUpdate(
+    // Atomically increment customer's creditNoteBalance and lazily ensure B2C/B2B ledger account
+    const updatedCustomer = await Customer.findByIdAndUpdate(
       customerId,
       { $inc: { creditNoteBalance: finalTotal } },
-      { session }
+      { session, new: true }
     );
+    if (updatedCustomer && !updatedCustomer.ledgerAccountId && !updatedCustomer.isWalkIn) {
+      try {
+        const { ensureCustomerLedgerAccount } = await import(
+          "../../../parties/customers/services/customerAdvance.service.js"
+        );
+        await ensureCustomerLedgerAccount(
+          updatedCustomer,
+          workspaceId,
+          companyId,
+          user?._id || null,
+          session
+        );
+      } catch (cnLedgerErr) {
+        console.warn("[Credit Note] Lazy customer ledger provisioning warning:", cnLedgerErr.message);
+      }
+    }
   }
 
   return createdNote;

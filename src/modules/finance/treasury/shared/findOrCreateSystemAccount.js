@@ -199,4 +199,28 @@ export const getUpiClearingAccount = async (
   );
 };
 
+/**
+ * Finds or creates the Daily Counter Cash Clearing Account (Asset / Cash).
+ * Holds day-to-day drawer cash movements until consolidated at Business Day close.
+ */
+export const getCounterCashClearingAccount = async (
+  workspaceId,
+  companyId,
+  userId,
+  session = null,
+) => {
+  return findOrCreateSystemAccount(
+    workspaceId,
+    companyId,
+    userId,
+    "SYS-COUNTER-CASH",
+    "Daily Counter Cash Clearing",
+    "ASSET",
+    "CASH",
+    "SYS-TRANSIT-ASSETS",
+    "Transit Assets",
+    session,
+  );
+};
+
 export default findOrCreateSystemAccount;

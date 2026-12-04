@@ -234,7 +234,8 @@ const reverseJournalVoucherBalances = async (voucher, lines, companyId, workspac
       workspaceId,
       debitChange,
       creditChange,
-      postingDate
+      postingDate,
+      { session }
     );
 
     // Re-calculate running balances now that the entries are removed

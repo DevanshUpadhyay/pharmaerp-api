@@ -11,13 +11,18 @@ import ProductFacility from "../../../catalog/products/models/productFacility.mo
 import gstLedgerRepository from "../../../finance/gst-ledger/repositories/gstLedger.repository.js";
 import Company from "../../../organization/companies/models/company.model.js";
 import journalVoucherService from "../../../finance/journal-vouchers/services/journalVoucher.service.js";
+import journalPostingService from "../../../finance/journal-vouchers/services/journalPosting.service.js";
+import JournalLine from "../../../finance/journal-vouchers/models/journalLine.model.js";
 import accountRepository from "../../../finance/chart-of-accounts/repositories/account.repository.js";
 import cashTransactionService from "../../../finance/treasury/cash-management/cash-transactions/services/cashTransaction.service.js";
 
 import bankTransactionService from "../../../finance/treasury/bank-management/bank-transactions/services/bankTransaction.service.js";
 import BankAccount from "../../../finance/treasury/bank-management/bank-accounts/models/bankAccount.model.js";
 import PaymentQr from "../../../finance/treasury/payment-qr/models/paymentQr.model.js";
-import { getUpiClearingAccount } from "../../../finance/treasury/shared/findOrCreateSystemAccount.js";
+import {
+  getUpiClearingAccount,
+  getCounterCashClearingAccount,
+} from "../../../finance/treasury/shared/findOrCreateSystemAccount.js";
 
 import voucherNumberService from "../../../finance/journal-vouchers/services/voucherNumber.service.js";
 import cashTransactionRepository from "../../../finance/treasury/cash-management/cash-transactions/repositories/cashTransaction.repository.js";
@@ -37,6 +42,28 @@ import { CUSTOMER_TRANSACTION_TYPE, CREDIT_STATUS } from "../../../parties/custo
 import Customer from "../../../parties/customers/models/customer.model.js";
 import creditNoteService from "../../credit-notes/services/creditNote.service.js";
 import { resolveCustomerHistoryScope } from "../../../parties/customers/helpers/customerHistoryScope.js";
+import inventoryAccountingService from "../../../finance/inventory-accounting/inventoryAccounting.service.js";
+
+const snapshotInvoiceItemsCost = async (items = [], branchId, workspaceId, session = null) => {
+  if (!Array.isArray(items) || items.length === 0) {
+    return { items, totalCost: 0 };
+  }
+  const { totalCost, itemCosts } = await inventoryAccountingService.computeSaleItemsCogs(
+    items,
+    branchId,
+    workspaceId,
+    { session }
+  );
+  const enriched = items.map((item, idx) => {
+    const costInfo = itemCosts[idx];
+    if (costInfo && item && typeof item === "object") {
+      item.costPrice = costInfo.costPrice;
+      item.totalCost = costInfo.totalCost;
+    }
+    return item;
+  });
+  return { items: enriched, totalCost };
+};
 
 const isCreditNotePayment = (pType) => {
   const s = String(pType || "").toLowerCase().replace(/[\s_-]/g, "");
@@ -502,6 +529,9 @@ const deductInvoiceInventory = async (items, branchId, session) => {
 /**
  * Helper to delete all financial & treasury entries associated with an invoice (GSTR-1, Cash, Bank, JVs)
  */
+const escapeInvoiceRegex = (str) =>
+  String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 const cleanInvoiceAccountingEntries = async (
   invoiceId,
   invoiceNo,
@@ -526,35 +556,56 @@ const cleanInvoiceAccountingEntries = async (
     customerChangeDenominations
   );
 
-  // 3. Delete Bank Transactions & Linked Journal Vouchers
+  // 3. Collect all Bank Transactions & Linked Journal Vouchers (preserving exact regex safety)
+  const escapedInvNo = escapeInvoiceRegex(invoiceNo);
+  const invRegex = new RegExp(`(?:^|\\b)${escapedInvNo}(?:\\b|$)`);
   const bankTxQuery = {
+    ...(companyId ? { companyId } : {}),
     $or: [
       { referenceNumber: invoiceNo },
-      { narration: { $regex: invoiceNo } },
+      ...(escapedInvNo ? [{ narration: { $regex: invRegex } }] : []),
     ],
   };
   const relatedBankTxs = await BankTransaction.find(bankTxQuery).session(session);
   const btJvIds = relatedBankTxs.map((bt) => bt.journalVoucherId).filter(Boolean);
-  if (btJvIds.length > 0) {
-    await JournalVoucher.deleteMany({ _id: { $in: btJvIds } }, { session });
-    await mongoose.model("JournalLine").deleteMany({ voucherId: { $in: btJvIds } }, { session });
-    await Ledger.deleteMany({ voucherId: { $in: btJvIds } }, { session });
-  }
   await BankTransaction.deleteMany(bankTxQuery, { session });
 
-  // 4. Delete any remaining Journal Vouchers linked to this invoice
+  // 4. Find all Journal Vouchers linked to this invoice (both BankTransaction-linked and direct)
+  const jvOr = [
+    { referenceNumber: invoiceNo },
+    ...(escapedInvNo ? [{ narration: { $regex: invRegex } }] : []),
+    ...(btJvIds.length > 0 ? [{ _id: { $in: btJvIds } }] : []),
+  ];
   const jvQuery = {
-    $or: [
-      { referenceNumber: invoiceNo },
-      { narration: { $regex: invoiceNo } },
-    ],
+    ...(companyId ? { companyId } : {}),
+    $or: jvOr,
   };
   const relatedJvs = await JournalVoucher.find(jvQuery).session(session);
-  const remainingJvIds = relatedJvs.map((j) => j._id);
-  if (remainingJvIds.length > 0) {
-    await mongoose.model("JournalLine").deleteMany({ voucherId: { $in: remainingJvIds } }, { session });
-    await JournalVoucher.deleteMany({ _id: { $in: remainingJvIds } }, { session });
-    await Ledger.deleteMany({ voucherId: { $in: remainingJvIds } }, { session });
+  const uniqueJvMap = new Map();
+  for (const jv of relatedJvs || []) {
+    if (jv?._id) uniqueJvMap.set(String(jv._id), jv);
+  }
+  const uniqueJvs = Array.from(uniqueJvMap.values());
+  const allJvIds = uniqueJvs.map((j) => j._id);
+
+  // Reverse AccountBalance & recalculate Ledger for every POSTED voucher before deletion
+  for (const jv of uniqueJvs) {
+    if (jv.status === "POSTED") {
+      const lines = await JournalLine.find({ voucherId: jv._id }).session(session);
+      await journalPostingService.reverseJournalVoucherBalances(
+        jv,
+        lines,
+        companyId || jv.companyId,
+        jv.workspaceId,
+        { session }
+      );
+    }
+  }
+
+  if (allJvIds.length > 0) {
+    await JournalLine.deleteMany({ voucherId: { $in: allJvIds } }, { session });
+    await JournalVoucher.deleteMany({ _id: { $in: allJvIds } }, { session });
+    await Ledger.deleteMany({ voucherId: { $in: allJvIds } }, { session });
   }
 };
 
@@ -717,9 +768,11 @@ const postSaleAccounting = async ({
         if (pType === "advance") advancePortion += Number(p.amount || 0);
       }
 
-      // ONLY credit sales require booking a receivable (SALE JV: Customer Dr, Sales Cr)
-      // Pure Cash or UPI POS sales settle immediately and NEVER touch customer debtor ledger!
-      let needsSaleJv = (customer.ledgerAccountId && creditPortion > 0) ? 1 : 0;
+      // ONLY credit sales require booking a receivable (SALE JV: Customer Dr, Sales Cr).
+      // Pure Cash or UPI POS sales settle immediately and NEVER touch customer debtor ledger.
+      // NOTE: creditPortion > 0 MUST trigger needsSaleJv even when customer.ledgerAccountId is currently null
+      // so that lazy ledger provisioning creates the B2C subgroup ledger during postSaleAccounting.
+      let needsSaleJv = creditPortion > 0 ? 1 : 0;
       let needsReceiptJv = 0;
       let needsCashTx = 0;
 
@@ -847,10 +900,20 @@ const postSaleAccounting = async ({
           let cashLedgerAccountId = null;
           if (resolvedCashAccounts?.accounts && resolvedCashAccounts.accounts.length > 0) {
             const accounts = resolvedCashAccounts.accounts;
-            const bestCash = accounts.find(a => a.accountCode === "PETTY-CASH") 
+            const bestCash = accounts.find(a => a.accountCode === "SYS-COUNTER-CASH")
+                          || accounts.find(a => String(a.accountCode || "").startsWith("BCASH-"))
                           || accounts.find(a => String(a.accountName).toLowerCase().includes("cash"))
                           || accounts[0];
-            cashLedgerAccountId = bestCash._id;
+            cashLedgerAccountId = bestCash?._id || null;
+          }
+          if (!cashLedgerAccountId) {
+            const counterCashAcc = await getCounterCashClearingAccount(
+              invoice.workspaceId,
+              invoice.companyId,
+              user?._id,
+              session
+            );
+            cashLedgerAccountId = counterCashAcc?._id || null;
           }
 
           if (cashLedgerAccountId) {
@@ -889,6 +952,8 @@ const postSaleAccounting = async ({
                 narration: `Cash Received ${receiptNarrationSuffix} for Invoice ${invoice.invoiceNo}`,
                 counterpartyAccountId: receiptCounterpartyId,
                 denominations: receivedDenoms,
+                shiftId: invoice.shiftId || null,
+                businessDayId: invoice.businessDayId || null,
               };
 
               await cashTransactionService.createCashTransaction(
@@ -914,6 +979,8 @@ const postSaleAccounting = async ({
                   narration: `Change Returned for Invoice ${invoice.invoiceNo}`,
                   counterpartyAccountId: receiptCounterpartyId,
                   denominations: returnedDenoms,
+                  shiftId: invoice.shiftId || null,
+                  businessDayId: invoice.businessDayId || null,
                 };
 
                 await cashTransactionService.createCashTransaction(
@@ -931,6 +998,13 @@ const postSaleAccounting = async ({
             }
 
             if (!txSuccess) {
+              const counterCashAcc = await getCounterCashClearingAccount(
+                invoice.workspaceId,
+                invoice.companyId,
+                user?._id,
+                session
+              );
+              const fallbackCashAccId = counterCashAcc?._id || cashLedgerAccountId;
               const fallbackJvPayload = {
                 voucherNumber: nextReceiptJv(),
                 voucherDate: invoice.date || new Date(),
@@ -940,7 +1014,7 @@ const postSaleAccounting = async ({
                 status: "POSTED",
                 lines: [
                   {
-                    accountId: cashLedgerAccountId,
+                    accountId: fallbackCashAccId,
                     debit: amount,
                     credit: 0,
                     narration: `Cash Received for Invoice ${invoice.invoiceNo}`
@@ -1235,6 +1309,39 @@ const postSaleAccounting = async ({
       }
     }
   }
+
+    // 3. Perpetual Inventory Valuation: DR COGS / CR Medicine Stock (INVENTORY-STOCK)
+    if (Array.isArray(invoice.items) && invoice.items.length > 0) {
+      const { totalCost } = await snapshotInvoiceItemsCost(
+        invoice.items,
+        resolvedBranchId || invoice.branchId,
+        invoice.workspaceId,
+        session
+      );
+      if (totalCost > 0) {
+        if (typeof invoice.markModified === "function") {
+          invoice.markModified("items");
+        }
+        const cogsVoucherNo = await voucherNumberService.generateVoucherNumber(
+          invoice.companyId,
+          invoice.workspaceId,
+          "JOURNAL",
+          { session }
+        );
+        await inventoryAccountingService.postInventoryCostVoucher({
+          voucherNumber: cogsVoucherNo,
+          voucherDate: invoice.date || new Date(),
+          referenceNumber: invoice.invoiceNo,
+          narration: `Cost of Goods Sold for Invoice ${invoice.invoiceNo}`,
+          totalCost,
+          workspaceId: invoice.workspaceId,
+          companyId: invoice.companyId,
+          userId: user?._id || null,
+          isReversal: false,
+          session,
+        });
+      }
+    }
   } catch (jvErr) {
     console.error("Error generating journal vouchers for sale bill:", jvErr);
   }
@@ -1357,6 +1464,17 @@ const recordCustomerSale = async (customerId, saleData, companyId, workspaceId, 
 
   if (!customer) {
     throw new ApiError(404, "Customer not found");
+  }
+
+  // Strictly enforce GSTIN when creating a B2B tax invoice (never silently downgrade to B2C)
+  const requestedMode = String(saleData.billingMode || "B2C").toUpperCase();
+  const earlyGstin = (customer?.gstNumber || customer?.gstin || saleData.customerGstin || "").trim().toUpperCase();
+  const hasEarlyValidGst = earlyGstin.length >= 15 && /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(earlyGstin);
+  if (requestedMode === "B2B" && !hasEarlyValidGst) {
+    throw new ApiError(
+      400,
+      "B2B billing requires a customer with a valid 15-character GST Number."
+    );
   }
 
   // Resolve target branch and derive branch initials
@@ -1701,12 +1819,15 @@ const recordCustomerSale = async (customerId, saleData, companyId, workspaceId, 
     }
   }
 
-  // Enforce B2C invoice creation if customer does not have a valid GST number
+  // Strict B2B GST validation
   const resolvedCustomerGstin = (customer?.gstNumber || customer?.gstin || saleData.customerGstin || "").trim().toUpperCase();
   const customerHasValidGst = resolvedCustomerGstin.length >= 15 && /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(resolvedCustomerGstin);
-  let effectiveBillingMode = saleData.billingMode || "B2C";
+  const effectiveBillingMode = saleData.billingMode || "B2C";
   if (String(effectiveBillingMode).toUpperCase() === "B2B" && !customerHasValidGst) {
-    effectiveBillingMode = "B2C";
+    throw new ApiError(
+      400,
+      "B2B billing requires a customer with a valid 15-character GST Number."
+    );
   }
 
   // Detect inter-company counterparty (e.g. Pahuch buying from Agam)
@@ -1775,6 +1896,13 @@ const recordCustomerSale = async (customerId, saleData, companyId, workspaceId, 
     session = await mongoose.startSession();
     session.startTransaction();
   }
+
+  await snapshotInvoiceItemsCost(
+    newSale.items,
+    resolvedBranchId,
+    workspaceId || customer.workspaceId,
+    session
+  );
 
   const savedInvoice = await invoiceRepository.createInvoice(newSale, { session });
   _logTime('Invoice created in DB');
@@ -2001,11 +2129,14 @@ const updateCustomerSale = async (invoiceId, customerId, saleData, companyId, wo
     if (saleData.billingMode) {
       const updateCustGstin = (customer?.gstNumber || customer?.gstin || saleData.customerGstin || "").trim().toUpperCase();
       const updateCustHasGst = updateCustGstin.length >= 15 && /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(updateCustGstin);
-      let effectiveMode = saleData.billingMode;
-      if (String(effectiveMode).toUpperCase() === "B2B" && !updateCustHasGst) {
-        effectiveMode = "B2C";
+      const effectiveMode = String(saleData.billingMode).toUpperCase();
+      if (effectiveMode === "B2B" && !updateCustHasGst) {
+        throw new ApiError(
+          400,
+          "B2B billing requires a customer with a valid 15-character GST Number."
+        );
       }
-      existingInvoice.billingMode = effectiveMode;
+      existingInvoice.billingMode = saleData.billingMode;
     }
     existingInvoice.subtotal = Number(saleData.subtotal !== undefined ? saleData.subtotal : existingInvoice.subtotal);
     existingInvoice.discount = Number(saleData.discount !== undefined ? saleData.discount : existingInvoice.discount);
@@ -2041,6 +2172,15 @@ const updateCustomerSale = async (invoiceId, customerId, saleData, companyId, wo
       existingInvoice.status = saleData.status || existingInvoice.status || "Paid";
     }
     existingInvoice.items = Array.isArray(saleData.items) ? saleData.items : existingInvoice.items;
+    await snapshotInvoiceItemsCost(
+      existingInvoice.items,
+      resolvedBranchId || existingInvoice.branchId,
+      workspaceId || existingInvoice.workspaceId,
+      session
+    );
+    if (typeof existingInvoice.markModified === "function") {
+      existingInvoice.markModified("items");
+    }
     if (saleData.doctor !== undefined) existingInvoice.doctor = saleData.doctor;
     if (saleData.doctorName !== undefined && saleData.doctor === undefined) existingInvoice.doctor = saleData.doctorName;
     if (saleData.doctorId !== undefined) existingInvoice.doctorId = saleData.doctorId || null;
@@ -2553,6 +2693,8 @@ const getInvoiceById = async (invoiceId, companyId, workspaceId) => {
   return enriched;
 };
 
+export { cleanInvoiceAccountingEntries, postSaleAccounting };
+
 export default {
   recordCustomerSale,
   updateCustomerSale,
@@ -2561,5 +2703,7 @@ export default {
   getAllCustomerSales,
   getNextInvoiceNumber,
   getInvoiceById,
+  cleanInvoiceAccountingEntries,
+  postSaleAccounting,
 };
 

@@ -1,9 +1,24 @@
+import mongoose from "mongoose";
 import { BusinessDay } from "./businessDay.model.js";
 import { Shift } from "../shifts/shift.model.js";
 import ApiError from "../../../utils/ApiError.js";
 import BankAccount from "../../finance/treasury/bank-management/bank-accounts/models/bankAccount.model.js";
 import bankTransactionService from "../../finance/treasury/bank-management/bank-transactions/services/bankTransaction.service.js";
-import { getUpiClearingAccount } from "../../finance/treasury/shared/findOrCreateSystemAccount.js";
+import {
+  getUpiClearingAccount,
+  getCounterCashClearingAccount,
+} from "../../finance/treasury/shared/findOrCreateSystemAccount.js";
+import CashTransaction from "../../finance/treasury/cash-management/cash-transactions/models/cashTransaction.model.js";
+import {
+  CASH_TRANSACTION_DIRECTION,
+  CASH_TRANSACTION_STATUS,
+  CASH_SETTLEMENT_STATUS,
+} from "../../finance/treasury/cash-management/cash-transactions/constants/cashTransaction.constant.js";
+import branchCashRepository from "../../finance/treasury/cash-management/branch-cash/repositories/branchCash.repository.js";
+import journalVoucherService from "../../finance/journal-vouchers/services/journalVoucher.service.js";
+import voucherNumberService from "../../finance/journal-vouchers/services/voucherNumber.service.js";
+import { VOUCHER_TYPE } from "../../finance/journal-vouchers/constants/voucherType.constant.js";
+import { VOUCHER_STATUS } from "../../finance/journal-vouchers/constants/voucherStatus.constant.js";
 import {
   BANK_TRANSACTION_TYPE,
   BANK_TRANSACTION_DIRECTION,
@@ -340,6 +355,190 @@ export const aggregateBusinessDayUpiCollections = async (businessDay, shifts = [
 };
 
 /**
+ * Consolidate all PENDING_DAY_CLOSE counter CashTransactions for a Business Day
+ * into a single net Journal Voucher transferring the day's net cash movement
+ * from SYS-COUNTER-CASH (Daily Counter Cash Clearing) into Branch Cash (BCASH-xxxx).
+ */
+export const consolidateBusinessDayCash = async (businessDay, userId, options = {}) => {
+  if (!businessDay || businessDay.cashSettlementStatus === "SETTLED") {
+    return businessDay;
+  }
+
+  const providedSession = options.session || null;
+  const session = providedSession || (await mongoose.startSession());
+  if (!providedSession) {
+    session.startTransaction();
+  }
+
+  try {
+    const now = new Date();
+    const dayEnd = businessDay.actualClosedAt || now;
+    const round2 = (n) => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
+
+    const pendingTxs = await CashTransaction.find({
+      workspaceId: businessDay.workspaceId,
+      companyId: businessDay.companyId,
+      branchId: businessDay.branchId,
+      status: CASH_TRANSACTION_STATUS.POSTED,
+      settlementStatus: CASH_SETTLEMENT_STATUS.PENDING_DAY_CLOSE,
+      isDeleted: false,
+      $or: [
+        { businessDayId: businessDay._id },
+        { businessDayId: null, transactionDate: { $lte: dayEnd } },
+      ],
+    }).session(session);
+
+    if (!pendingTxs || pendingTxs.length === 0) {
+      if (!providedSession) {
+        await session.commitTransaction();
+        session.endSession();
+      }
+      businessDay.cashSettlementStatus = "NOT_APPLICABLE";
+      businessDay.cashSettledAt = now;
+      businessDay.cashSettledBy = userId;
+      businessDay.cashSettlementVoucherId = null;
+      businessDay.cashSettlementSummary = {
+        grossCashIn: 0,
+        grossCashOut: 0,
+        netCash: 0,
+        transactionCount: 0,
+      };
+      return businessDay;
+    }
+
+    let rawIn = 0;
+    let rawOut = 0;
+    const txIds = [];
+
+    for (const tx of pendingTxs) {
+      txIds.push(tx._id);
+      const amt = Math.abs(Number(tx.amount || 0));
+      if (tx.direction === CASH_TRANSACTION_DIRECTION.CREDIT) {
+        rawIn += amt;
+      } else {
+        rawOut += amt;
+      }
+    }
+
+    const grossCashIn = round2(rawIn);
+    const grossCashOut = round2(rawOut);
+    const netCash = round2(grossCashIn - grossCashOut);
+
+    let voucherId = null;
+
+    if (Math.abs(netCash) > 0.005) {
+      const branchCash = await branchCashRepository.findByBranchId(
+        businessDay.branchId,
+        businessDay.companyId,
+        { session }
+      );
+      if (!branchCash?.ledgerAccountId) {
+        throw new ApiError(400, "Branch Cash ledger account not found for Business Day cash consolidation");
+      }
+
+      const counterCashAccount = await getCounterCashClearingAccount(
+        businessDay.workspaceId,
+        businessDay.companyId,
+        userId,
+        session
+      );
+      if (!counterCashAccount?._id) {
+        throw new ApiError(400, "Daily Counter Cash Clearing account could not be resolved");
+      }
+
+      const absNet = round2(Math.abs(netCash));
+      const voucherNumber = await voucherNumberService.generateVoucherNumber(
+        businessDay.companyId,
+        businessDay.workspaceId,
+        VOUCHER_TYPE.JOURNAL,
+        { session }
+      );
+
+      const signPrefix = netCash >= 0 ? "+" : "-";
+      const narration = `Business Day ${businessDay.businessDayNo} Net Counter Cash Settlement (In: ₹${grossCashIn.toFixed(2)}, Out: ₹${grossCashOut.toFixed(2)}, Net: ${signPrefix}₹${absNet.toFixed(2)} across ${pendingTxs.length} txns)`;
+
+      const debitAccountId =
+        netCash > 0 ? branchCash.ledgerAccountId.toString() : counterCashAccount._id.toString();
+      const creditAccountId =
+        netCash > 0 ? counterCashAccount._id.toString() : branchCash.ledgerAccountId.toString();
+
+      const jv = await journalVoucherService.createJournalVoucher(
+        businessDay.workspaceId,
+        businessDay.companyId,
+        userId,
+        {
+          voucherNumber,
+          voucherDate: dayEnd,
+          voucherType: VOUCHER_TYPE.JOURNAL,
+          referenceNumber: `BD-${businessDay.businessDayNo}`,
+          narration,
+          status: VOUCHER_STATUS.POSTED,
+          lines: [
+            {
+              accountId: debitAccountId,
+              debit: absNet,
+              credit: 0,
+              narration,
+            },
+            {
+              accountId: creditAccountId,
+              debit: 0,
+              credit: absNet,
+              narration,
+            },
+          ],
+        },
+        { session }
+      );
+
+      voucherId = jv._id;
+    }
+
+    await CashTransaction.updateMany(
+      {
+        _id: { $in: txIds },
+        settlementStatus: CASH_SETTLEMENT_STATUS.PENDING_DAY_CLOSE,
+      },
+      {
+        $set: {
+          settlementStatus: CASH_SETTLEMENT_STATUS.SETTLED,
+          settledAt: now,
+          dayClosingVoucherId: voucherId,
+          businessDayId: businessDay._id,
+        },
+      },
+      { session }
+    );
+
+    if (!providedSession) {
+      await session.commitTransaction();
+      session.endSession();
+    }
+
+    businessDay.cashSettlementStatus = "SETTLED";
+    businessDay.cashSettledAt = now;
+    businessDay.cashSettledBy = userId;
+    businessDay.cashSettlementVoucherId = voucherId;
+    businessDay.cashSettlementSummary = {
+      grossCashIn,
+      grossCashOut,
+      netCash,
+      transactionCount: pendingTxs.length,
+    };
+
+    return businessDay;
+  } catch (error) {
+    if (!providedSession) {
+      try {
+        await session.abortTransaction();
+      } catch {}
+      session.endSession();
+    }
+    throw error;
+  }
+};
+
+/**
  * Closes a Business Day.
  *
  * On close:
@@ -536,6 +735,9 @@ export const closeBusinessDay = async (businessDayId, userId, payload = {}) => {
       console.error("[BusinessDay] Error settling consolidated UPI bank transactions at business day close:", upiSettleErr);
     }
   }
+
+  // ── Consolidated Counter Cash Settlement across all shifts ────────────────
+  await consolidateBusinessDayCash(businessDay, userId);
 
   if (note) businessDay.note = note;
 

@@ -109,6 +109,7 @@ const getLedgerEntries = async (
     const accountFilter = {
       isDeleted: false,
       accountCategory: "CASH",
+      accountCode: { $nin: ["SYS-COUNTER-CASH", "SYS-CASH-IN-TRANSIT"] },
     };
     if (query.companyId) {
       accountFilter.companyId = query.companyId;

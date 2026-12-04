@@ -235,6 +235,34 @@ const businessDaySchema = new mongoose.Schema(
       },
     ],
 
+    // ── Consolidated Counter Cash Settlement (populated at Business Day Close) ─
+    cashSettlementStatus: {
+      type: String,
+      enum: ["PENDING", "SETTLED", "NOT_APPLICABLE"],
+      default: "PENDING",
+      index: true,
+    },
+    cashSettledAt: {
+      type: Date,
+      default: null,
+    },
+    cashSettledBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    cashSettlementVoucherId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "JournalVoucher",
+      default: null,
+    },
+    cashSettlementSummary: {
+      grossCashIn: { type: Number, default: 0 },
+      grossCashOut: { type: Number, default: 0 },
+      netCash: { type: Number, default: 0 },
+      transactionCount: { type: Number, default: 0 },
+    },
+
     // ── Notes ─────────────────────────────────────────────────────────────────
     note: {
       type: String,

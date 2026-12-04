@@ -10,16 +10,26 @@ import customerRepository from "../repositories/customer.repository.js";
 import branchRepository from "../../../organization/branches/repositories/branch.repository.js";
 import gstLedgerRepository from "../../../finance/gst-ledger/repositories/gstLedger.repository.js";
 import financialPeriodRepository from "../../../finance/financial-periods/repositories/financialPeriod.repository.js";
-import { CUSTOMER_STATUS, CUSTOMER_TYPE, CUSTOMER_TRANSACTION_TYPE } from "../constants/customer.constant.js";
+import {
+  CUSTOMER_STATUS,
+  CUSTOMER_TYPE,
+  CUSTOMER_CATEGORY,
+  CUSTOMER_TRANSACTION_TYPE,
+  isValidGstNumber,
+} from "../constants/customer.constant.js";
 import Customer from "../models/customer.model.js";
 import Batch from "../../../catalog/products/models/batch.model.js";
 import ProductFacility from "../../../catalog/products/models/productFacility.model.js";
+import Account from "../../../finance/chart-of-accounts/models/account.model.js";
 import accountRepository from "../../../finance/chart-of-accounts/repositories/account.repository.js";
 import accountGroupRepository from "../../../finance/chart-of-accounts/repositories/accountGroup.repository.js";
 import accountBalanceRepository from "../../../finance/account-balances/repositories/accountBalance.repository.js";
 import openingBalanceService from "../../../finance/opening-balances/services/openingBalance.service.js";
 import ledgerService from "../../../finance/ledger/services/ledger.service.js";
-import customerAdvanceService from "./customerAdvance.service.js";
+import customerAdvanceService, {
+  ensureCustomerDebtorsGroup,
+  ensureCustomerLedgerAccount,
+} from "./customerAdvance.service.js";
 import CustomerAdvanceTransaction from "../models/customerAdvanceTransaction.model.js";
 import CustomerCreditTransaction from "../models/customerCreditTransaction.model.js";
 import SharedContactGroup from "../models/sharedContactGroup.model.js";
@@ -36,71 +46,15 @@ const findOrCreateWalkInCustomer = async (workspaceId, companyId, userId = null,
   }
 
   try {
-    // 2. Ensure CURRENT_ASSETS and SUNDRY_DEBTORS groups exist
-    let currentAssetsGroup = await accountGroupRepository.findGroupByCode(companyId, "CURRENT_ASSETS", { session });
-    if (!currentAssetsGroup) {
-      currentAssetsGroup = await accountGroupRepository.createGroup(
-        {
-          workspaceId,
-          companyId,
-          groupCode: "CURRENT_ASSETS",
-          groupName: "Current Assets",
-          nature: "ASSET",
-          parentGroupId: null,
-          isSystemGroup: true,
-          createdBy: userId,
-        },
-        { session }
-      );
-    }
-
-    let sundryDebtorsGroup = await accountGroupRepository.findGroupByCode(companyId, "SUNDRY_DEBTORS", { session });
-    if (!sundryDebtorsGroup) {
-      sundryDebtorsGroup = await accountGroupRepository.createGroup(
-        {
-          workspaceId,
-          companyId,
-          groupCode: "SUNDRY_DEBTORS",
-          groupName: "Sundry Debtors",
-          nature: "ASSET",
-          parentGroupId: currentAssetsGroup._id,
-          isSystemGroup: true,
-          createdBy: userId,
-        },
-        { session }
-      );
-    }
-
-    // 3. Find or create CUST-WALKIN system ledger account
-    let ledgerAccount = await accountRepository.findAccountByCode(companyId, "CUST-WALKIN", { session });
-    if (!ledgerAccount) {
-      ledgerAccount = await accountRepository.createAccount(
-        {
-          workspaceId,
-          companyId,
-          accountCode: "CUST-WALKIN",
-          accountName: "Walk-in Customer",
-          accountGroupId: sundryDebtorsGroup._id,
-          accountNature: "ASSET",
-          accountCategory: "CUSTOMER",
-          openingBalance: 0,
-          openingBalanceType: "dr",
-          status: "active",
-          isSystemAccount: true,
-          createdBy: userId,
-        },
-        { session }
-      );
-    }
-
-    // 4. Create the Walk-in Customer document
+    // Walk-in customer never maintains credit/advance ledger balances
     const walkInCustomer = await customerRepository.createCustomer(
       {
         workspaceId,
         companyId,
         branchId: null,
         customerCode: "WALK-IN",
-        customerType: CUSTOMER_TYPE.WALK_IN,
+        customerType: CUSTOMER_TYPE.B2C,
+        customerCategory: CUSTOMER_CATEGORY.WALK_IN,
         name: "Walk-in Customer",
         mobile: null,
         alternateMobile: null,
@@ -118,7 +72,7 @@ const findOrCreateWalkInCustomer = async (workspaceId, companyId, userId = null,
         isWalkIn: true,
         isSystemCustomer: true,
         status: "active",
-        ledgerAccountId: ledgerAccount?._id || null,
+        ledgerAccountId: null,
         createdBy: userId,
       },
       { session }
@@ -149,6 +103,7 @@ const createCustomer = async (workspaceId, companyId, userId, payload) => {
     branchId,
     customerCode,
     customerType,
+    customerCategory,
     name,
     mobile,
     alternateMobile,
@@ -165,6 +120,25 @@ const createCustomer = async (workspaceId, companyId, userId, payload) => {
     notes,
     status,
   } = payload;
+
+  const resolvedType = customerType
+    ? String(customerType).trim().toUpperCase()
+    : CUSTOMER_TYPE.B2C;
+
+  if (!Object.values(CUSTOMER_TYPE).includes(resolvedType)) {
+    throw new ApiError(400, "Customer type must be B2C or B2B");
+  }
+
+  const normalizedGst = gstNumber ? String(gstNumber).trim().toUpperCase() : null;
+  if (resolvedType === CUSTOMER_TYPE.B2B && !isValidGstNumber(normalizedGst)) {
+    throw new ApiError(400, "A valid 15-character GST Number is required for B2B customers");
+  }
+
+  const resolvedCategory = customerCategory
+    ? String(customerCategory).trim().toLowerCase()
+    : resolvedType === CUSTOMER_TYPE.B2B
+      ? CUSTOMER_CATEGORY.WHOLESALE
+      : CUSTOMER_CATEGORY.RETAIL;
 
   if (branchId) {
     const branch = await branchRepository.findBranchByIdAndCompany(
@@ -186,8 +160,7 @@ const createCustomer = async (workspaceId, companyId, userId, payload) => {
   // Prevent duplicate Walk-in customer creation
   const isWalkInAttempt =
     payload.isWalkIn === true ||
-    customerType === CUSTOMER_TYPE.WALK_IN ||
-    customerType === "walk_in" ||
+    resolvedCategory === CUSTOMER_CATEGORY.WALK_IN ||
     customerCode === "WALK-IN" ||
     name?.trim().toLowerCase() === "walk-in customer";
 
@@ -201,108 +174,88 @@ const createCustomer = async (workspaceId, companyId, userId, payload) => {
     }
   }
 
+  const parsedOpeningBalance = Number(openingBalance || 0);
+  // Eager ledger account ONLY for B2B customers or B2C customers starting with an opening balance.
+  // Normal B2C customers receive their ledger lazily on first Credit / Advance / Credit Note activity.
+  const shouldCreateLedger =
+    resolvedType === CUSTOMER_TYPE.B2B || parsedOpeningBalance > 0;
+
   const session = await mongoose.startSession();
   session.startTransaction();
 
   try {
-    // 1. Get or create CURRENT_ASSETS account group
-    let currentAssetsGroup = await accountGroupRepository.findGroupByCode(companyId, "CURRENT_ASSETS", { session });
-    
-    if (!currentAssetsGroup) {
-      currentAssetsGroup = await accountGroupRepository.createGroup({
+    let ledgerAccount = null;
+
+    if (shouldCreateLedger) {
+      const targetDebtorsGroup = await ensureCustomerDebtorsGroup(
         workspaceId,
         companyId,
-        groupCode: "CURRENT_ASSETS",
-        groupName: "Current Assets",
-        nature: "ASSET",
-        parentGroupId: null,
-        isSystemGroup: true,
+        resolvedType,
+        userId,
+        session,
+      );
+
+      const accCode = customerCode
+        ? `CUST-${customerCode}`
+        : `CUST-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+      ledgerAccount = await accountRepository.createAccount({
+        workspaceId,
+        companyId,
+        accountCode: accCode,
+        accountName: `${name} - Customer`,
+        accountGroupId: targetDebtorsGroup._id,
+        accountNature: "ASSET",
+        accountCategory: "CUSTOMER",
+        openingBalance: parsedOpeningBalance,
+        openingBalanceType: openingBalanceType || "dr",
+        status: "active",
+        isSystemAccount: false,
         createdBy: userId,
       }, { session });
     }
 
-    // 2. Get or create SUNDRY_DEBTORS account group
-    let sundryDebtorsGroup = await accountGroupRepository.findGroupByCode(companyId, "SUNDRY_DEBTORS", { session });
-    
-    if (!sundryDebtorsGroup) {
-      sundryDebtorsGroup = await accountGroupRepository.createGroup({
-        workspaceId,
-        companyId,
-        groupCode: "SUNDRY_DEBTORS",
-        groupName: "Sundry Debtors",
-        nature: "ASSET",
-        parentGroupId: currentAssetsGroup._id,
-        isSystemGroup: true,
-        createdBy: userId,
-      }, { session });
-    }
-
-    const accCode = customerCode
-      ? `CUST-${customerCode}`
-      : `CUST-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
-    const ledgerAccount = await accountRepository.createAccount({
-      workspaceId,
-      companyId,
-      accountCode: accCode,
-      accountName: `${name} - Customer`,
-      accountGroupId: sundryDebtorsGroup._id,
-      accountNature: "ASSET",
-      accountCategory: "CUSTOMER",
-      openingBalance: openingBalance || 0,
-      openingBalanceType: openingBalanceType || "dr",
-      status: "active",
-      isSystemAccount: false,
-      createdBy: userId,
-    }, { session });
-
-    // 3. Create the Customer with the linked ledger account
+    // Create the Customer document
     const customer = await customerRepository.createCustomer({
       workspaceId,
       companyId,
       branchId: branchId || null,
       customerCode,
-      customerType,
+      customerType: resolvedType,
+      customerCategory: resolvedCategory,
       name,
       mobile,
       alternateMobile,
       email,
-      gstNumber,
+      gstNumber: normalizedGst,
       panNumber,
       drugLicenseNumber,
       billingAddress,
       shippingAddress,
       creditLimit,
       creditDays,
-      openingBalance,
+      openingBalance: parsedOpeningBalance,
       openingBalanceType,
       notes,
       status,
-      ledgerAccountId: ledgerAccount._id,
+      ledgerAccountId: ledgerAccount?._id || null,
       createdBy: userId,
     }, { session });
 
-    // 4. Post Opening Balance Journal if opening balance is provided
-    console.log("--- CUSTOMER CREATION LOG ---");
-    console.log(`Customer Ledger Account created with ID: ${ledgerAccount._id}`);
-    console.log(`Opening Balance value: ${openingBalance}`);
-    if (openingBalance && openingBalance > 0) {
-      console.log("Posting Opening Balance Journal...");
+    // Post Opening Balance Journal if opening balance > 0
+    if (ledgerAccount && parsedOpeningBalance > 0) {
       try {
         await openingBalanceService.postOpeningBalanceJournal(
           workspaceId,
           companyId,
           userId,
           ledgerAccount._id,
-          openingBalance,
+          parsedOpeningBalance,
           openingBalanceType || "dr",
           { session }
         );
-        console.log("Successfully posted Opening Balance Journal");
       } catch (err) {
         console.error("Failed to post opening balance:", err);
       }
-    } else {
-      console.log("No opening balance provided or it is <= 0. Skipping journal.");
     }
 
     await session.commitTransaction();
@@ -805,8 +758,10 @@ const addCustomerRelationship = async (
         name: name.trim(),
         mobile: cleanPhone || sourceCustomer.mobile,
         gender: gender || null,
-        customerType: "other",
+        customerType: CUSTOMER_TYPE.B2C,
+        customerCategory: CUSTOMER_CATEGORY.OTHER,
         customerCode: null,
+        ledgerAccountId: null,
         createdBy: userId,
         status: "active",
       });
@@ -1054,8 +1009,11 @@ const updateCustomer = async (
   }
 
   if (customer.isWalkIn) {
-    if (payload.customerType && payload.customerType !== CUSTOMER_TYPE.WALK_IN) {
+    if (payload.customerType && payload.customerType !== CUSTOMER_TYPE.B2C) {
       throw new ApiError(400, "Walk-in Customer type cannot be changed.");
+    }
+    if (payload.customerCategory && payload.customerCategory !== CUSTOMER_CATEGORY.WALK_IN) {
+      throw new ApiError(400, "Walk-in Customer category cannot be changed.");
     }
     if (payload.creditLimit && Number(payload.creditLimit) > 0) {
       throw new ApiError(400, "Credit Limit cannot be assigned to Walk-in Customer.");
@@ -1066,7 +1024,7 @@ const updateCustomer = async (
   } else {
     if (
       payload.isWalkIn === true ||
-      payload.customerType === CUSTOMER_TYPE.WALK_IN ||
+      payload.customerCategory === CUSTOMER_CATEGORY.WALK_IN ||
       payload.customerType === "walk_in" ||
       payload.customerCode === "WALK-IN"
     ) {
@@ -1077,10 +1035,30 @@ const updateCustomer = async (
     }
   }
 
+  const previousType = customer.customerType;
+  const previousOB = Number(customer.openingBalance || 0);
+  const nextType = payload.customerType
+    ? String(payload.customerType).trim().toUpperCase()
+    : customer.customerType;
+
+  if (!Object.values(CUSTOMER_TYPE).includes(nextType)) {
+    throw new ApiError(400, "Customer type must be B2C or B2B");
+  }
+
+  const nextGst =
+    payload.gstNumber !== undefined
+      ? (payload.gstNumber ? String(payload.gstNumber).trim().toUpperCase() : null)
+      : customer.gstNumber;
+
+  if (nextType === CUSTOMER_TYPE.B2B && !isValidGstNumber(nextGst)) {
+    throw new ApiError(400, "A valid 15-character GST Number is required for B2B customers");
+  }
+
   const allowedFields = [
     "branchId",
     "customerCode",
     "customerType",
+    "customerCategory",
     "name",
     "mobile",
     "alternateMobile",
@@ -1100,11 +1078,53 @@ const updateCustomer = async (
 
   allowedFields.forEach((field) => {
     if (payload[field] !== undefined) {
-      customer[field] = payload[field];
+      if (field === "customerType") customer[field] = nextType;
+      else if (field === "gstNumber") customer[field] = nextGst;
+      else customer[field] = payload[field];
     }
   });
 
   await customerRepository.saveCustomer(customer);
+
+  const nextOB = Number(customer.openingBalance || 0);
+  const needsLedger =
+    !customer.isWalkIn &&
+    (nextType === CUSTOMER_TYPE.B2B || nextOB > 0);
+
+  if (needsLedger && !customer.ledgerAccountId) {
+    const ledgerAcc = await ensureCustomerLedgerAccount(
+      customer,
+      workspaceId,
+      companyId,
+      userId,
+      null,
+    );
+    if (nextOB > 0 && previousOB === 0 && ledgerAcc?._id) {
+      try {
+        await openingBalanceService.postOpeningBalanceJournal(
+          workspaceId,
+          companyId,
+          userId,
+          ledgerAcc._id,
+          nextOB,
+          customer.openingBalanceType || "dr",
+        );
+      } catch (err) {
+        console.error("Failed to post opening balance on update:", err);
+      }
+    }
+  } else if (customer.ledgerAccountId && payload.customerType && previousType !== nextType) {
+    const targetDebtorsGroup = await ensureCustomerDebtorsGroup(
+      workspaceId,
+      companyId,
+      nextType,
+      userId,
+      null,
+    );
+    await Account.findByIdAndUpdate(customer.ledgerAccountId, {
+      accountGroupId: targetDebtorsGroup._id,
+    });
+  }
 
   return customer.toSafeObject();
 };
@@ -1346,24 +1366,30 @@ const previewImport = async (workspaceId, companyId, fileBuffer, importType = "b
 
     let state = null;
     if (gstNumber) {
-      // Relaxed validation to allow 12-character legacy GSTs (State Code + PAN)
-      if (true) {
+      if (importType === "b2b" && !isValidGstNumber(gstNumber)) {
+        errors.push("Invalid 15-character GST Number format for B2B customer");
+      } else {
         existingGSTs.add(gstNumber);
         const stateCode = gstNumber.substring(0, 2);
         if (GST_STATE_CODES[stateCode]) {
           state = GST_STATE_CODES[stateCode];
         }
       }
+    } else if (importType === "b2b") {
+      errors.push("GST Number is required for B2B customer");
     }
 
-    
-
-
+    const rowCustomerType =
+      importType === "b2c" ? CUSTOMER_TYPE.B2C : CUSTOMER_TYPE.B2B;
+    const rowCustomerCategory =
+      importType === "b2c" ? CUSTOMER_CATEGORY.RETAIL : CUSTOMER_CATEGORY.WHOLESALE;
 
     return {
       rowNumber: index + headerRowIndex + 2, // Accounting for header and 0-indexing
       data: {
         name: businessName,
+        customerType: rowCustomerType,
+        customerCategory: rowCustomerCategory,
         contactPerson: contactPerson || null,
         mobile: mobile || null,
         alternateMobile: alternateMobile || null,
@@ -1428,35 +1454,21 @@ const confirmImport = async (workspaceId, companyId, userId, customersData, impo
       if (n) existingKeys.add(`${n}|${m}|${e}|${city}`);
     });
 
-    let debtorsGroup = await AccountGroup.findOne({ workspaceId, companyId, groupCode: "SUNDRY_DEBTORS" }) 
-                      || await AccountGroup.findOne({ workspaceId, companyId, groupName: "Sundry Debtors" });
-    
-    if (!debtorsGroup) {
-        let currentAssets = await AccountGroup.findOne({ workspaceId, companyId, groupCode: "CURRENT_ASSETS" }) 
-                            || await AccountGroup.findOne({ workspaceId, companyId, groupName: /Current Asset/i });
-        if (!currentAssets) {
-            currentAssets = await AccountGroup.create({
-                workspaceId,
-                companyId,
-                groupName: "Current Assets",
-                groupCode: "CURRENT_ASSETS",
-                nature: "ASSET",
-                isSystemGroup: true,
-                createdBy: userId,
-            });
-        }
-        
-        debtorsGroup = await AccountGroup.create({
-            workspaceId,
-            companyId,
-            groupName: "Sundry Debtors",
-            groupCode: "SUNDRY_DEBTORS",
-            parentGroupId: currentAssets._id,
-            nature: "ASSET",
-            isSystemGroup: true,
-            createdBy: userId,
-        });
-    }
+    const defaultRowType =
+      importType === "b2c" ? CUSTOMER_TYPE.B2C : CUSTOMER_TYPE.B2B;
+
+    const b2cDebtorsGroup = await ensureCustomerDebtorsGroup(
+      workspaceId,
+      companyId,
+      CUSTOMER_TYPE.B2C,
+      userId,
+    );
+    const b2bDebtorsGroup = await ensureCustomerDebtorsGroup(
+      workspaceId,
+      companyId,
+      CUSTOMER_TYPE.B2B,
+      userId,
+    );
     
     // To maximize performance, we completely skip checking the database for existing codes.
     // We rely entirely on the 8-character cryptographic hex string which gives 4.2 billion combinations,
@@ -1473,13 +1485,32 @@ const confirmImport = async (workspaceId, companyId, userId, customersData, impo
       const emailLowerCase = (customerData.email || "").toLowerCase().trim();
       const customerKey = `${normalizedName}|${mobile}|${emailLowerCase}|${normalizedCity}`;
 
+      const rowType = customerData.customerType
+        ? String(customerData.customerType).trim().toUpperCase()
+        : defaultRowType;
+      const rowCategory = customerData.customerCategory
+        ? String(customerData.customerCategory).trim().toLowerCase()
+        : rowType === CUSTOMER_TYPE.B2B
+          ? CUSTOMER_CATEGORY.WHOLESALE
+          : CUSTOMER_CATEGORY.RETAIL;
+      const normalizedRowGst = customerData.gstNumber
+        ? String(customerData.gstNumber).trim().toUpperCase()
+        : null;
+
+      if (rowType === CUSTOMER_TYPE.B2B && !isValidGstNumber(normalizedRowGst)) {
+        results.failed++;
+        results.errors.push(
+          `Skipped "${customerData.name || "Unknown"}": Valid 15-character GST Number is required for B2B customers.`
+        );
+        continue;
+      }
       
       // Prevent duplicates in the same batch
       existingKeys.add(customerKey);
       
       // Auto-generate unique code that won't collide even across concurrent chunks
       let customerCode = customerData.customerCode ? String(customerData.customerCode).trim().toUpperCase() : null;
-      if (importType === "b2c") {
+      if (rowType === CUSTOMER_TYPE.B2C) {
         customerCode = null; // B2C customer code can be skipped cleanly
       } else if (!customerCode) {
         do {
@@ -1487,31 +1518,43 @@ const confirmImport = async (workspaceId, companyId, userId, customersData, impo
         } while(usedCodes.has(customerCode));
         usedCodes.add(customerCode);
       }
-      
-      const accountId = new mongoose.Types.ObjectId();
-      const accCode = customerCode 
-        ? `CUST-${customerCode}` 
-        : `CUST-${accountId.toString().slice(-8).toUpperCase()}-${Date.now().toString(36).toUpperCase()}`;
-      const accountName = `${customerData.name} - Customer`;
-      
-      accountsToInsert.push({
-        _id: accountId,
-        workspaceId,
-        companyId,
-        accountCode: accCode,
-        accountName: accountName,
-        accountGroupId: debtorsGroup?._id,
-        accountNature: "ASSET",
-        accountCategory: "CUSTOMER",
-        openingBalance: customerData.openingBalance || 0,
-        openingBalanceType: customerData.openingBalanceType || "dr",
-        status: "active",
-        isSystemAccount: false,
-        createdBy: userId,
-      });
+
+      const rowOpeningBalance = Number(customerData.openingBalance || 0);
+      const needsLedger =
+        rowType === CUSTOMER_TYPE.B2B || rowOpeningBalance > 0;
+      let accountId = null;
+
+      if (needsLedger) {
+        accountId = new mongoose.Types.ObjectId();
+        const accCode = customerCode 
+          ? `CUST-${customerCode}` 
+          : `CUST-${accountId.toString().slice(-8).toUpperCase()}-${Date.now().toString(36).toUpperCase()}`;
+        const accountName = `${customerData.name} - Customer`;
+        const targetGroup =
+          rowType === CUSTOMER_TYPE.B2B ? b2bDebtorsGroup : b2cDebtorsGroup;
+
+        accountsToInsert.push({
+          _id: accountId,
+          workspaceId,
+          companyId,
+          accountCode: accCode,
+          accountName: accountName,
+          accountGroupId: targetGroup?._id,
+          accountNature: "ASSET",
+          accountCategory: "CUSTOMER",
+          openingBalance: rowOpeningBalance,
+          openingBalanceType: customerData.openingBalanceType || "dr",
+          status: "active",
+          isSystemAccount: false,
+          createdBy: userId,
+        });
+      }
 
       payloadsToInsert.push({
         ...customerData,
+        customerType: rowType,
+        customerCategory: rowCategory,
+        gstNumber: normalizedRowGst,
         customerCode,
         billingAddress: customerData.address || {},
         shippingAddress: customerData.address || {},

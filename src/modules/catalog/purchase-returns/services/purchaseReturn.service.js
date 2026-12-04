@@ -17,6 +17,7 @@ import gstLedgerRepository from "../../../finance/gst-ledger/repositories/gstLed
 import financialPeriodRepository from "../../../finance/financial-periods/repositories/financialPeriod.repository.js";
 import journalVoucherService from "../../../finance/journal-vouchers/services/journalVoucher.service.js";
 import journalPostingService from "../../../finance/journal-vouchers/services/journalPosting.service.js";
+import journalCancellationService from "../../../finance/journal-vouchers/services/journalCancellation.service.js";
 import JournalVoucher from "../../../finance/journal-vouchers/models/journalVoucher.model.js";
 import Ledger from "../../../finance/ledger/models/ledger.model.js";
 import { ensureSupplierLedgerAccount } from "../../../parties/suppliers/services/supplier.service.js";
@@ -26,6 +27,7 @@ import CreditNote from "../../../sales/credit-notes/models/creditNote.model.js";
 import { CREDIT_NOTE_SOURCE, CREDIT_NOTE_STATUS } from "../../../sales/credit-notes/constants/creditNote.constant.js";
 import { VOUCHER_TYPE } from "../../../finance/journal-vouchers/constants/voucherType.constant.js";
 import { VOUCHER_STATUS } from "../../../finance/journal-vouchers/constants/voucherStatus.constant.js";
+import inventoryAccountingService from "../../../finance/inventory-accounting/inventoryAccounting.service.js";
 import {
   PURCHASE_RETURN_STATUS,
   RETURN_MOTIVE,
@@ -1644,7 +1646,8 @@ const createPurchaseReturn = async (
 
   // 7. Post Journal Voucher (Outside transaction to preserve ledger independent isolation)
   try {
-    const { cogsAccount, taxAccount } = await ensurePurchaseAccounts(workspaceId, companyId, userId);
+    const { inventoryAccount, cogsAccount, taxAccount } = await ensurePurchaseAccounts(workspaceId, companyId, userId);
+    const stockAccount = inventoryAccount || cogsAccount;
 
     let supplierAccountId = null;
     if (!isInterBranch && supplier) {
@@ -1663,39 +1666,36 @@ const createPurchaseReturn = async (
     const refDocNo = creditNoteNo || debitNoteNo || returnNo;
     const isCN = Boolean(creditNoteNo || isCreditNote);
 
-    if (!isInterBranch && supplierAccountId && cogsAccount) {
-      const lines = [
-        {
-          accountId: supplierAccountId.toString(),
-          debit: grandTotal,
-          credit: 0,
-          narration: isCN
-            ? `Credit Note #${refDocNo} to ${supplier.businessName || supplier.name || "Supplier"}`
-            : `Debit Note #${refDocNo} to ${supplier.businessName || supplier.name || "Supplier"}`,
-        },
-        {
-          accountId: cogsAccount._id.toString(),
-          debit: 0,
-          credit: taxableSubtotal,
-          narration: `Purchase Return reversal for #${refDocNo}`,
-        },
-      ];
+    if (!isInterBranch && supplierAccountId && stockAccount) {
+      const { totalCost: bookCost } = await inventoryAccountingService.computeSaleItemsCogs(
+        (processedItems || []).map((i) => ({
+          productId: i.productId,
+          batchId: i.batchId,
+          batchNo: i.batchNo,
+          qty: Number(i.returnQty || i.qty || 0),
+          freeQty: 0,
+          rate: Number(i.rate || 0),
+        })),
+        resolvedBranchId,
+        workspaceId
+      );
 
-      if (taxAccount && totalGst > 0) {
-        lines.push({
-          accountId: taxAccount._id.toString(),
-          debit: 0,
-          credit: totalGst,
-          narration: `ITC Reversal for #${refDocNo}`,
-        });
-      }
-
-      // Small rounding adjustment
-      const totDebit = lines.reduce((acc, l) => acc + l.debit, 0);
-      const totCredit = lines.reduce((acc, l) => acc + l.credit, 0);
-      if (Math.abs(totDebit - totCredit) > 0.0001) {
-        lines[1].credit += totDebit - totCredit;
-      }
+      const lines = buildPurchaseReturnJournalLines({
+        supplierAccountId,
+        stockAccount,
+        cogsAccount,
+        taxAccount,
+        grandTotal,
+        taxableSubtotal,
+        totalGst,
+        bookCost,
+        supplierNarration: isCN
+          ? `Credit Note #${refDocNo} to ${supplier.businessName || supplier.name || "Supplier"}`
+          : `Debit Note #${refDocNo} to ${supplier.businessName || supplier.name || "Supplier"}`,
+        returnNarration: `Purchase Return Medicine Stock reversal for #${refDocNo}`,
+        gstNarration: `ITC Reversal for #${refDocNo}`,
+        varianceNarration: `Purchase Return cost variance for #${refDocNo}`,
+      });
 
       const jv = await journalVoucherService.createJournalVoucher(
         workspaceId,
@@ -1714,15 +1714,17 @@ const createPurchaseReturn = async (
       );
 
       if (jv && jv._id) {
-        try {
-          await journalPostingService.postJournalVoucher(
-            jv._id,
-            companyId,
-            workspaceId,
-            resolvedUserId
-          );
-        } catch (postErr) {
-          console.warn("Failed to post JV immediately upon purchase return creation:", postErr?.message);
+        if (jv.status !== VOUCHER_STATUS.POSTED) {
+          try {
+            await journalPostingService.postJournalVoucher(
+              jv._id,
+              companyId,
+              workspaceId,
+              resolvedUserId
+            );
+          } catch (postErr) {
+            console.warn("Failed to post JV immediately upon purchase return creation:", postErr?.message);
+          }
         }
 
         await purchaseReturnRepository.updatePurchaseReturn(
@@ -2066,6 +2068,23 @@ const cancelPurchaseReturn = async (
       }
     }
 
+    // Reverse linked Journal Voucher if present
+    if (returnDoc.journalVoucherId) {
+      try {
+        await journalCancellationService.cancelJournalVoucher(
+          returnDoc.journalVoucherId,
+          companyId,
+          workspaceId,
+          userId,
+          { session }
+        );
+      } catch (jvCancelErr) {
+        if (!String(jvCancelErr?.message || "").includes("already cancelled")) {
+          throw jvCancelErr;
+        }
+      }
+    }
+
     // Mark return cancelled
     await purchaseReturnRepository.updatePurchaseReturn(
       returnId,
@@ -2231,133 +2250,91 @@ const dispatchReturnBox = async (
   return updated;
 };
 
+export const buildPurchaseReturnJournalLines = ({
+  supplierAccountId,
+  stockAccount,
+  cogsAccount = null,
+  taxAccount = null,
+  grandTotal,
+  taxableSubtotal,
+  totalGst = 0,
+  bookCost = 0,
+  supplierNarration,
+  returnNarration,
+  gstNarration,
+  varianceNarration,
+}) => {
+  const round2 = inventoryAccountingService.round2;
+  const debitTotal = round2(grandTotal);
+  const supplierTaxable = round2(taxableSubtotal);
+  const resolvedBookCost = Number(bookCost || 0) > 0 ? round2(bookCost) : supplierTaxable;
+  const hasSeparateVarianceAcc =
+    cogsAccount &&
+    String(cogsAccount._id) !== String(stockAccount._id) &&
+    Number(bookCost || 0) > 0;
+  const variance = hasSeparateVarianceAcc
+    ? round2(resolvedBookCost - supplierTaxable)
+    : 0;
+  const inventoryCredit =
+    Math.abs(variance) > 0.01 ? resolvedBookCost : supplierTaxable;
+
+  const lines = [
+    {
+      accountId: supplierAccountId.toString(),
+      debit: debitTotal,
+      credit: 0,
+      narration: supplierNarration,
+    },
+    {
+      accountId: stockAccount._id.toString(),
+      debit: 0,
+      credit: inventoryCredit,
+      narration: returnNarration,
+    },
+  ];
+
+  if (Math.abs(variance) > 0.01) {
+    lines.push({
+      accountId: cogsAccount._id.toString(),
+      debit: variance > 0 ? variance : 0,
+      credit: variance < 0 ? Math.abs(variance) : 0,
+      narration: varianceNarration || returnNarration,
+    });
+  }
+
+  if (taxAccount && Number(totalGst) > 0) {
+    lines.push({
+      accountId: taxAccount._id.toString(),
+      debit: 0,
+      credit: round2(totalGst),
+      narration: gstNarration,
+    });
+  }
+
+  const totDebit = round2(lines.reduce((acc, l) => acc + Number(l.debit || 0), 0));
+  const totCredit = round2(lines.reduce((acc, l) => acc + Number(l.credit || 0), 0));
+  if (Math.abs(totDebit - totCredit) > 0.0001) {
+    lines[1].credit = round2(lines[1].credit + (totDebit - totCredit));
+  }
+
+  return lines;
+};
+
 /**
- * Ensure COGS/Purchase account and Tax/GST account exist with valid AccountGroup
+ * Ensure Medicine Stock (Asset), COGS (Expense), and Tax/GST accounts exist
  */
-export const ensurePurchaseAccounts = async (workspaceId, companyId, userId = null) => {
-  const Account = mongoose.model("Account");
-  const AccountGroup = mongoose.model("AccountGroup");
-
-  let cogsAccount =
-    (await Account.findOne({
-      workspaceId,
-      companyId,
-      accountCode: "COGS",
-    })) ||
-    (await Account.findOne({
-      workspaceId,
-      companyId,
-      accountCategory: "PURCHASE",
-    })) ||
-    (await Account.findOne({
-      workspaceId,
-      companyId,
-      accountNature: "EXPENSE",
-    }));
-
-  if (!cogsAccount) {
-    let expenseGroup =
-      (await AccountGroup.findOne({
-        workspaceId,
-        companyId,
-        groupCode: { $in: ["COGS_GROUP", "OPERATING_EXPENSES", "DIRECT_EXPENSES"] },
-      })) ||
-      (await AccountGroup.findOne({
-        workspaceId,
-        companyId,
-        nature: "EXPENSE",
-      }));
-
-    if (!expenseGroup) {
-      expenseGroup = await AccountGroup.create({
-        workspaceId,
-        companyId,
-        groupName: "Direct Expenses",
-        groupCode: "DIRECT_EXPENSES",
-        nature: "EXPENSE",
-        isSystemGroup: true,
-        createdBy: userId,
-      });
-    }
-
-    cogsAccount = await Account.create({
-      workspaceId,
-      companyId,
-      accountCode: "PURCHASE",
-      accountName: "Purchase Account",
-      accountGroupId: expenseGroup._id,
-      accountNature: "EXPENSE",
-      accountCategory: "PURCHASE",
-      status: "active",
-      isSystemAccount: true,
-      createdBy: userId,
-    });
-    await accountBalanceRepository.ensureInitialAccountBalances([cogsAccount]);
-  }
-
-  let taxAccount =
-    (await Account.findOne({
-      workspaceId,
-      companyId,
-      accountCode: "TAX-PAYABLE",
-    })) ||
-    (await Account.findOne({
-      workspaceId,
-      companyId,
-      accountCategory: "GST",
-    })) ||
-    (await Account.findOne({
-      workspaceId,
-      companyId,
-      $or: [{ accountName: /GST/i }, { accountName: /Tax/i }],
-    }));
-
-  if (!taxAccount) {
-    let dutiesGroup =
-      (await AccountGroup.findOne({
-        workspaceId,
-        companyId,
-        groupCode: { $in: ["DUTIES_AND_TAXES", "CURRENT_LIABILITIES"] },
-      })) ||
-      (await AccountGroup.findOne({
-        workspaceId,
-        companyId,
-        $or: [
-          { groupName: /Duties/i },
-          { groupName: /Tax/i },
-          { nature: "LIABILITY" },
-          { nature: "ASSET" },
-        ],
-      }));
-
-    if (!dutiesGroup) {
-      dutiesGroup = await AccountGroup.create({
-        workspaceId,
-        companyId,
-        groupName: "Duties & Taxes",
-        groupCode: "DUTIES_AND_TAXES",
-        nature: "LIABILITY",
-        isSystemGroup: true,
-        createdBy: userId,
-      });
-    }
-
-    taxAccount = await Account.create({
-      workspaceId,
-      companyId,
-      accountCode: "GST-INPUT",
-      accountName: "Input GST Tax Account",
-      accountGroupId: dutiesGroup._id,
-      accountNature: "ASSET",
-      accountCategory: "GST",
-      status: "active",
-      isSystemAccount: true,
-      createdBy: userId,
-    });
-    await accountBalanceRepository.ensureInitialAccountBalances([taxAccount]);
-  }
-
-  return { cogsAccount, taxAccount };
+export const ensurePurchaseAccounts = async (
+  workspaceId,
+  companyId,
+  userId = null,
+  options = {}
+) => {
+  return inventoryAccountingService.resolveInventoryAccounts(
+    workspaceId,
+    companyId,
+    userId,
+    options
+  );
 };
 
 /**
@@ -2437,44 +2414,43 @@ export const syncPurchaseReturnLedger = async (
       resolvedUserId
     );
 
-    const { cogsAccount, taxAccount } = await ensurePurchaseAccounts(
+    const { inventoryAccount, cogsAccount, taxAccount } = await ensurePurchaseAccounts(
       workspaceId,
       companyId,
       resolvedUserId
     );
+    const stockAccount = inventoryAccount || cogsAccount;
 
-    if (supplierAccountId && cogsAccount) {
+    if (supplierAccountId && stockAccount) {
       const narrationText = `Debit Note #${debitNoteNo} / Credit Note #${activeCreditNoteNo} to ${supplier.businessName || supplier.name || "Supplier"}`;
-      const lines = [
-        {
-          accountId: supplierAccountId.toString(),
-          debit: grandTotal,
-          credit: 0,
-          narration: narrationText,
-        },
-        {
-          accountId: cogsAccount._id.toString(),
-          debit: 0,
-          credit: taxableSubtotal,
-          narration: `Purchase Return reversal for CN #${activeCreditNoteNo} (DN #${debitNoteNo})`,
-        },
-      ];
+      const branchIdForCost = returnDoc.branchId?._id || returnDoc.branchId || null;
+      const { totalCost: bookCost } = await inventoryAccountingService.computeSaleItemsCogs(
+        (returnDoc.items || []).map((i) => ({
+          productId: i.productId,
+          batchId: i.batchId,
+          batchNo: i.batchNo,
+          qty: Number(i.returnQty || i.qty || 0),
+          freeQty: 0,
+          rate: Number(i.rate || 0),
+        })),
+        branchIdForCost,
+        workspaceId
+      );
 
-      if (taxAccount && totalGst > 0) {
-        lines.push({
-          accountId: taxAccount._id.toString(),
-          debit: 0,
-          credit: totalGst,
-          narration: `ITC Reversal for CN #${activeCreditNoteNo} (DN #${debitNoteNo})`,
-        });
-      }
-
-      // Small rounding adjustment
-      const totDebit = lines.reduce((acc, l) => acc + l.debit, 0);
-      const totCredit = lines.reduce((acc, l) => acc + l.credit, 0);
-      if (Math.abs(totDebit - totCredit) > 0.0001) {
-        lines[1].credit += totDebit - totCredit;
-      }
+      const lines = buildPurchaseReturnJournalLines({
+        supplierAccountId,
+        stockAccount,
+        cogsAccount,
+        taxAccount,
+        grandTotal,
+        taxableSubtotal,
+        totalGst,
+        bookCost,
+        supplierNarration: narrationText,
+        returnNarration: `Purchase Return Medicine Stock reversal for CN #${activeCreditNoteNo} (DN #${debitNoteNo})`,
+        gstNarration: `ITC Reversal for CN #${activeCreditNoteNo} (DN #${debitNoteNo})`,
+        varianceNarration: `Purchase Return cost variance for CN #${activeCreditNoteNo} (DN #${debitNoteNo})`,
+      });
 
       const jv = await journalVoucherService.createJournalVoucher(
         workspaceId,
@@ -2491,15 +2467,17 @@ export const syncPurchaseReturnLedger = async (
       );
 
       if (jv && jv._id) {
-        try {
-          await journalPostingService.postJournalVoucher(
-            jv._id,
-            companyId,
-            workspaceId,
-            resolvedUserId
-          );
-        } catch (postErr) {
-          console.warn("Failed to post JV immediately upon purchase return dispatch:", postErr?.message);
+        if (jv.status !== VOUCHER_STATUS.POSTED) {
+          try {
+            await journalPostingService.postJournalVoucher(
+              jv._id,
+              companyId,
+              workspaceId,
+              resolvedUserId
+            );
+          } catch (postErr) {
+            console.warn("Failed to post JV immediately upon purchase return dispatch:", postErr?.message);
+          }
         }
 
         await PurchaseReturn.findByIdAndUpdate(returnDoc._id, {
@@ -2565,48 +2543,40 @@ export const syncInterCompanyDestinationLedger = async (returnDoc, userId = null
     }
 
     if (!customer && originName) {
+      const hasValidOriginGst =
+        originGst.length >= 15 &&
+        /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(originGst);
       customer = await Customer.create({
         workspaceId,
         companyId: destCompanyId,
         name: originName,
-        customerType: "wholesale",
-        gstNumber: originGst || null,
-        status: "Active",
+        customerType: hasValidOriginGst ? "B2B" : "B2C",
+        customerCategory: "wholesale",
+        gstNumber: hasValidOriginGst ? originGst : null,
+        status: "active",
       });
     }
 
     // 3. Resolve Customer Ledger Account in Destination Company
     let customerAccountId = customer?.ledgerAccountId || null;
     if (!customerAccountId && customer) {
-      let debtorsGroup =
-        (await AccountGroup.findOne({
-          workspaceId,
-          companyId: destCompanyId,
-          groupCode: "SUNDRY_DEBTORS",
-        })) ||
-        (await AccountGroup.findOne({
-          workspaceId,
-          companyId: destCompanyId,
-          groupName: /Debtors/i,
-        }));
-
-      if (!debtorsGroup) {
-        debtorsGroup = await AccountGroup.create({
-          workspaceId,
-          companyId: destCompanyId,
-          groupName: "Sundry Debtors",
-          groupCode: "SUNDRY_DEBTORS",
-          nature: "ASSET",
-          isSystemGroup: true,
-        });
-      }
+      const { ensureCustomerDebtorsGroup } = await import(
+        "../../../parties/customers/services/customerAdvance.service.js"
+      );
+      const targetDebtorsGroup = await ensureCustomerDebtorsGroup(
+        workspaceId,
+        destCompanyId,
+        customer.customerType || "B2B",
+        null,
+        null
+      );
 
       const acc = await Account.create({
         workspaceId,
         companyId: destCompanyId,
         accountName: customer.name || originName,
         accountCode: `CUST-${(customer.customerCode || originCompany?.code || "IC").slice(0, 10)}`,
-        accountGroupId: debtorsGroup._id,
+        accountGroupId: targetDebtorsGroup._id,
         accountNature: "ASSET",
         accountCategory: "CUSTOMER",
         status: "active",
@@ -2729,7 +2699,7 @@ export const syncInterCompanyDestinationLedger = async (returnDoc, userId = null
         }
       );
 
-      if (jv && jv._id) {
+      if (jv && jv._id && jv.status !== VOUCHER_STATUS.POSTED) {
         try {
           await journalPostingService.postJournalVoucher(
             jv._id,
@@ -2739,6 +2709,36 @@ export const syncInterCompanyDestinationLedger = async (returnDoc, userId = null
           );
         } catch {
           // non-blocking
+        }
+      }
+
+      // Post destination company Medicine Stock restock (DR INVENTORY-STOCK / CR COGS)
+      if (Array.isArray(returnDoc.items) && returnDoc.items.length > 0) {
+        const destBranchId = returnDoc.shippingDetails?.destinationBranchId || returnDoc.branchId || null;
+        const { totalCost: destRestockCost } = await inventoryAccountingService.computeSaleItemsCogs(
+          returnDoc.items.map((i) => ({
+            productId: i.productId,
+            batchId: i.batchId,
+            batchNo: i.batchNo,
+            qty: Number(i.returnQty || i.qty || 0),
+            freeQty: 0,
+            costPrice: Number(i.costPrice || i.unitCost || 0),
+            rate: Number(i.rate || 0),
+          })),
+          destBranchId,
+          workspaceId
+        );
+        if (destRestockCost > 0) {
+          await inventoryAccountingService.postInventoryCostVoucher({
+            voucherDate: returnDoc.creditNoteDate || returnDoc.returnDate || new Date(),
+            referenceNumber: refDocNo,
+            narration: `Inter-Company Stock Restock for Return #${refDocNo} from ${originName}`,
+            totalCost: destRestockCost,
+            workspaceId,
+            companyId: destCompanyId,
+            userId: userId || returnDoc.createdBy,
+            isReversal: true,
+          });
         }
       }
     }
