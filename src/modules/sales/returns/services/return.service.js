@@ -2256,13 +2256,31 @@ const buildIncomingPurchaseReturnQuery = ({ workspaceId, companyId, returnId }) 
  * Ingest fresh / general return items directly into active shelf inventory (Stock Matrix)
  * Works for both Inter-Company purchase returns (including cross-workspace) and direct sales returns.
  */
+const resolveFreshSalesItemKey = (item, idx = 0) =>
+  String(
+    item?._id ||
+      item?.id ||
+      `item-${idx}:${item?.productId || item?.product || ""}:${String(
+        item?.batch || item?.batchNo || item?.batchNumber || ""
+      )
+        .replace(/\s*\[.*?\]\s*/g, "")
+        .trim()}`
+  );
+
 const ingestFreshStockToStore = async (
   returnId,
   companyId,
   targetBranchId,
   workspaceId,
-  userId
+  userId,
+  destination = "STOCK_MATRIX",
+  selectedItemIds = undefined
 ) => {
+  const normalizedDestination =
+    String(destination || "STOCK_MATRIX").toUpperCase() === "SCRAP_BIN"
+      ? "SCRAP_BIN"
+      : "STOCK_MATRIX";
+  const isScrapDestination = normalizedDestination === "SCRAP_BIN";
   const isObjectId = mongoose.Types.ObjectId.isValid(returnId);
   const prQuery = buildIncomingPurchaseReturnQuery({ workspaceId, companyId, returnId });
 
@@ -2277,7 +2295,9 @@ const ingestFreshStockToStore = async (
       companyId,
       targetBranchId,
       workspaceId,
-      userId
+      userId,
+      normalizedDestination,
+      selectedItemIds
     );
     return await projectPurchaseReturnToSalesReturn(updatedPr, companyId, workspaceId);
   }
@@ -2328,27 +2348,55 @@ const ingestFreshStockToStore = async (
   const workspaceObjId = new mongoose.Types.ObjectId(workspaceId);
 
   // Filter fresh general items
-  const freshItems = (salesReturn.items || []).filter((item) => {
-    const motive = String(
-      item.motive || item.condition || salesReturn.returnMotive || "general"
-    ).toLowerCase();
-    const isBroken = motive === "broken" || motive.includes("damag");
-    const isExpired = motive === "expired" || motive.includes("expir");
-    return !isBroken && !isExpired;
-  });
+  const taggedFreshItems = (salesReturn.items || [])
+    .map((item, idx) => ({ item, idx, key: resolveFreshSalesItemKey(item, idx) }))
+    .filter(({ item }) => {
+      const motive = String(
+        item.motive || item.condition || salesReturn.returnMotive || "general"
+      ).toLowerCase();
+      const isBroken = motive === "broken" || motive.includes("damag");
+      const isExpired = motive === "expired" || motive.includes("expir");
+      return !isBroken && !isExpired;
+    });
 
-  if (freshItems.length === 0) {
+  if (taggedFreshItems.length === 0) {
     throw new ApiError(
       400,
       "No fresh general items found in this sales return eligible for shelf inventory ingestion"
     );
   }
 
+  const existingKeys = new Set(
+    (salesReturn.ingestionDetails?.ingestedItemKeys || []).map((k) => String(k))
+  );
+  const remainingFresh = taggedFreshItems.filter(({ key }) => !existingKeys.has(key));
+
+  if (remainingFresh.length === 0) {
+    throw new ApiError(400, "All fresh items in this sales return have already been processed");
+  }
+
+  let itemsToProcess = remainingFresh;
+  if (Array.isArray(selectedItemIds)) {
+    if (selectedItemIds.length === 0) {
+      throw new ApiError(400, "Please select at least one item to import");
+    }
+    const selectedSet = new Set(selectedItemIds.map((id) => String(id)));
+    itemsToProcess = remainingFresh.filter(
+      ({ item, key }) =>
+        selectedSet.has(key) ||
+        (item._id && selectedSet.has(String(item._id))) ||
+        (item.id && selectedSet.has(String(item.id)))
+    );
+    if (itemsToProcess.length === 0) {
+      throw new ApiError(400, "No eligible unprocessed items matched your selection");
+    }
+  }
+
   const session = await mongoose.startSession();
   session.startTransaction();
 
   try {
-    for (const item of freshItems) {
+    for (const { item } of itemsToProcess) {
       const cleanBatchNo = String(
         item.batch || item.batchNo || item.batchNumber || ""
       ).replace(/\s*\[.*?\]\s*/g, "").trim();
@@ -2359,6 +2407,72 @@ const ingestFreshStockToStore = async (
       const qtyToIngest = Math.max(0, Number(item.qty || item.quantity || item.returnQty || 0));
 
       if (qtyToIngest <= 0) continue;
+
+      if (isScrapDestination) {
+        const scrapBatchNo = `${cleanBatchNo} [FRESH_RETURN]`;
+        let scrapBatch = await Batch.findOne({
+          workspaceId: workspaceObjId,
+          branch_id: branchObjId,
+          product: productObjId,
+          batchNo: scrapBatchNo,
+        }).session(session);
+
+        if (scrapBatch) {
+          scrapBatch.scrapQty = (Number(scrapBatch.scrapQty) || 0) + qtyToIngest;
+          scrapBatch.scrapType = "FRESH_RETURN";
+          scrapBatch.isIncoming = true;
+          scrapBatch.sourceBranchId = salesReturn.branchId;
+          scrapBatch.sourceCompanyId = salesReturn.companyId;
+          scrapBatch.sourceTransferOrderNo = salesReturn.returnNo || salesReturn.invoiceNo;
+          scrapBatch.isDeleted = false;
+          await scrapBatch.save({ session });
+        } else {
+          scrapBatch = new Batch({
+            workspaceId: workspaceObjId,
+            branch_id: branchObjId,
+            product: productObjId,
+            batchNo: scrapBatchNo,
+            originalBatchNo: cleanBatchNo,
+            scrapType: "FRESH_RETURN",
+            batchQty: 0,
+            scrapQty: qtyToIngest,
+            brokenQty: 0,
+            expiredQty: 0,
+            isIncoming: true,
+            sourceBranchId: salesReturn.branchId,
+            sourceCompanyId: salesReturn.companyId,
+            sourceTransferOrderNo: salesReturn.returnNo || salesReturn.invoiceNo,
+            mrp: Number(item.mrp || item.price || item.rate || 0),
+            MRP: Number(item.mrp || item.price || item.rate || 0),
+            rate: Number(item.rate || item.price || 0),
+            expiryDate: item.expiry || item.expDate || "",
+          });
+          await scrapBatch.save({ session });
+        }
+
+        let facility = await ProductFacility.findOne({
+          workspaceId: workspaceObjId,
+          facility_id: branchObjId,
+          product_id: productObjId,
+        }).session(session);
+
+        if (facility) {
+          facility.scrapQty = (Number(facility.scrapQty) || 0) + qtyToIngest;
+          await facility.save({ session });
+        } else {
+          facility = new ProductFacility({
+            workspaceId: workspaceObjId,
+            facility_id: branchObjId,
+            product_id: productObjId,
+            total_qty_available: 0,
+            qoh: 0,
+            atp: 0,
+            scrapQty: qtyToIngest,
+          });
+          await facility.save({ session });
+        }
+        continue;
+      }
 
       // 1. Find or create sellable shelf batch in target branch
       let shelfBatch = await Batch.findOne({
@@ -2421,11 +2535,35 @@ const ingestFreshStockToStore = async (
       }
     }
 
+    const updatedKeys = new Set(existingKeys);
+    const prevDestEntries = Array.isArray(salesReturn.ingestionDetails?.itemDestinations)
+      ? [...salesReturn.ingestionDetails.itemDestinations]
+      : [];
+    const destMap = new Map(prevDestEntries.map((d) => [String(d.itemKey), d.destination]));
+
+    for (const { key } of itemsToProcess) {
+      updatedKeys.add(key);
+      destMap.set(key, normalizedDestination);
+    }
+
+    const allFreshProcessed = taggedFreshItems.every(({ key }) => updatedKeys.has(key));
+    const distinctDestinations = new Set(Array.from(destMap.values()));
+    const summaryDestination =
+      distinctDestinations.size > 1
+        ? "MIXED"
+        : Array.from(distinctDestinations)[0] || normalizedDestination;
+
     salesReturn.ingestionDetails = {
-      ingestedToStore: true,
+      ingestedToStore: allFreshProcessed,
       ingestedAt: new Date(),
       ingestedBy: userId || null,
       ingestedBranchId: branchObjId,
+      ingestedDestination: summaryDestination,
+      ingestedItemKeys: Array.from(updatedKeys),
+      itemDestinations: Array.from(destMap.entries()).map(([itemKey, dest]) => ({
+        itemKey,
+        destination: dest,
+      })),
     };
     await salesReturn.save({ session });
 

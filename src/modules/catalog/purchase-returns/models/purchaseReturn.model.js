@@ -279,6 +279,24 @@ const purchaseReturnSchema = new mongoose.Schema(
         ref: "Branch",
         default: null,
       },
+      ingestedDestination: {
+        type: String,
+        enum: ["STOCK_MATRIX", "SCRAP_BIN", "MIXED", null],
+        default: "STOCK_MATRIX",
+      },
+      ingestedItemKeys: {
+        type: [String],
+        default: [],
+      },
+      itemDestinations: {
+        type: [
+          {
+            itemKey: { type: String },
+            destination: { type: String, enum: ["STOCK_MATRIX", "SCRAP_BIN"] },
+          },
+        ],
+        default: [],
+      },
     },
 
     scrapDetails: {

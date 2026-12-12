@@ -3940,13 +3940,29 @@ const resolveTargetWorkspaceProductId = async ({
 /**
  * Ingest Fresh General Return stock from a Debit Note directly into the active store's shelf inventory
  */
+const resolveFreshIngestItemKey = (item, originalIdx = 0) =>
+  String(
+    item?._id ||
+      item?.id ||
+      `item-${originalIdx}:${item?.productId?._id || item?.productId || item?.product || ""}:${stripBatchTags(
+        item?.batchNo || item?.batch || item?.batchNumber || ""
+      )}`
+  );
+
 const ingestFreshStockToStore = async (
   returnId,
   companyId,
   targetBranchId,
   workspaceId,
-  userId
+  userId,
+  destination = "STOCK_MATRIX",
+  selectedItemIds = undefined
 ) => {
+  const normalizedDestination =
+    String(destination || "STOCK_MATRIX").toUpperCase() === "SCRAP_BIN"
+      ? "SCRAP_BIN"
+      : "STOCK_MATRIX";
+  const isScrapDestination = normalizedDestination === "SCRAP_BIN";
   const returnDoc = await findReturnForCompanyOrDestination(
     returnId,
     companyId,
@@ -3990,26 +4006,54 @@ const ingestFreshStockToStore = async (
 
     // Filter items eligible for fresh shelf ingestion:
     // Either return is SELLABLE motive, or item sourceBin is SCRAP_FRESH or SELLABLE, or not broken/expired
-    const freshItems = (returnDoc.items || []).filter((item) => {
-      const isBroken =
-        item.sourceBin === "SCRAP_BROKEN" ||
-        returnDoc.returnMotive === "BROKEN" ||
-        (item.batchNo && item.batchNo.includes("[BROKEN]"));
-      const isExpired =
-        item.sourceBin === "SCRAP_EXPIRED" ||
-        returnDoc.returnMotive === "EXPIRED" ||
-        (item.batchNo && item.batchNo.includes("[EXPIRED]"));
-      return !isBroken && !isExpired;
-    });
+    const taggedFreshItems = (returnDoc.items || [])
+      .map((item, idx) => ({ item, idx, key: resolveFreshIngestItemKey(item, idx) }))
+      .filter(({ item }) => {
+        const isBroken =
+          item.sourceBin === "SCRAP_BROKEN" ||
+          returnDoc.returnMotive === "BROKEN" ||
+          (item.batchNo && item.batchNo.includes("[BROKEN]"));
+        const isExpired =
+          item.sourceBin === "SCRAP_EXPIRED" ||
+          returnDoc.returnMotive === "EXPIRED" ||
+          (item.batchNo && item.batchNo.includes("[EXPIRED]"));
+        return !isBroken && !isExpired;
+      });
 
-    if (freshItems.length === 0) {
+    if (taggedFreshItems.length === 0) {
       throw new ApiError(
         400,
         "No fresh general items found in this Debit Note eligible for shelf inventory ingestion"
       );
     }
 
-    for (const item of freshItems) {
+    const existingKeys = new Set(
+      (returnDoc.ingestionDetails?.ingestedItemKeys || []).map((k) => String(k))
+    );
+    const remainingFresh = taggedFreshItems.filter(({ key }) => !existingKeys.has(key));
+
+    if (remainingFresh.length === 0) {
+      throw new ApiError(400, "All fresh items in this Debit Note have already been processed");
+    }
+
+    let itemsToProcess = remainingFresh;
+    if (Array.isArray(selectedItemIds)) {
+      if (selectedItemIds.length === 0) {
+        throw new ApiError(400, "Please select at least one item to import");
+      }
+      const selectedSet = new Set(selectedItemIds.map((id) => String(id)));
+      itemsToProcess = remainingFresh.filter(
+        ({ item, key }) =>
+          selectedSet.has(key) ||
+          (item._id && selectedSet.has(String(item._id))) ||
+          (item.id && selectedSet.has(String(item.id)))
+      );
+      if (itemsToProcess.length === 0) {
+        throw new ApiError(400, "No eligible unprocessed items matched your selection");
+      }
+    }
+
+    for (const { item } of itemsToProcess) {
       const cleanBatchNo = stripBatchTags(item.batchNo);
       const productObjId = await resolveTargetWorkspaceProductId({
         item,
@@ -4020,6 +4064,81 @@ const ingestFreshStockToStore = async (
       const qtyToIngest = Number(item.returnQty) || 0;
 
       if (qtyToIngest <= 0) continue;
+
+      let sourceBatch = null;
+      if (item.batchId) {
+        sourceBatch = await Batch.findById(item.batchId).session(session);
+      }
+
+      if (isScrapDestination) {
+        const scrapBatchNo = `${cleanBatchNo} [FRESH_RETURN]`;
+        let scrapBatch = await Batch.findOne({
+          workspaceId: workspaceObjId,
+          branch_id: branchObjId,
+          product: productObjId,
+          batchNo: scrapBatchNo,
+        }).session(session);
+
+        if (scrapBatch) {
+          scrapBatch.scrapQty = (Number(scrapBatch.scrapQty) || 0) + qtyToIngest;
+          scrapBatch.scrapType = "FRESH_RETURN";
+          scrapBatch.isIncoming = true;
+          scrapBatch.sourceBranchId = returnDoc.branchId;
+          scrapBatch.sourceCompanyId = returnDoc.companyId;
+          scrapBatch.sourceTransferOrderNo = returnDoc.debitNoteNo || returnDoc.returnNo;
+          scrapBatch.isDeleted = false;
+          await scrapBatch.save({ session });
+        } else {
+          scrapBatch = new Batch({
+            workspaceId: workspaceObjId,
+            branch_id: branchObjId,
+            product: productObjId,
+            batchNo: scrapBatchNo,
+            originalBatchNo: cleanBatchNo,
+            scrapType: "FRESH_RETURN",
+            batchQty: 0,
+            scrapQty: qtyToIngest,
+            brokenQty: 0,
+            expiredQty: 0,
+            isIncoming: true,
+            sourceBranchId: returnDoc.branchId,
+            sourceCompanyId: returnDoc.companyId,
+            sourceTransferOrderNo: returnDoc.debitNoteNo || returnDoc.returnNo,
+            purchaseBillId: sourceBatch?.purchaseBillId || item.purchaseBillId || null,
+            mrp: sourceBatch?.mrp || sourceBatch?.MRP || item.mrp || 0,
+            MRP: sourceBatch?.MRP || sourceBatch?.mrp || item.mrp || 0,
+            ptr: sourceBatch?.ptr || item.rate || 0,
+            pts: sourceBatch?.pts || 0,
+            rate: sourceBatch?.rate || item.rate || 0,
+            finalRateA: sourceBatch?.finalRateA || item.rate || 0,
+            expiryDate: item.expiry || sourceBatch?.expiryDate || "",
+          });
+          await scrapBatch.save({ session });
+        }
+
+        let facility = await ProductFacility.findOne({
+          workspaceId: workspaceObjId,
+          facility_id: branchObjId,
+          product_id: productObjId,
+        }).session(session);
+
+        if (facility) {
+          facility.scrapQty = (Number(facility.scrapQty) || 0) + qtyToIngest;
+          await facility.save({ session });
+        } else {
+          facility = new ProductFacility({
+            workspaceId: workspaceObjId,
+            facility_id: branchObjId,
+            product_id: productObjId,
+            total_qty_available: 0,
+            qoh: 0,
+            atp: 0,
+            scrapQty: qtyToIngest,
+          });
+          await facility.save({ session });
+        }
+        continue;
+      }
 
       // 1. Find or create sellable shelf batch in resolvedBranchId
       let shelfBatch = await Batch.findOne({
@@ -4040,11 +4159,6 @@ const ingestFreshStockToStore = async (
           scrapType: { $in: ["NONE", null] },
           isDeleted: false,
         }).session(session);
-      }
-
-      let sourceBatch = null;
-      if (item.batchId) {
-        sourceBatch = await Batch.findById(item.batchId).session(session);
       }
 
       if (shelfBatch) {
@@ -4160,12 +4274,36 @@ const ingestFreshStockToStore = async (
       }
     }
 
-    // 4. Update PurchaseReturn ingestionDetails
+    // 4. Update PurchaseReturn ingestionDetails (supports partial & split-destination ingestion)
+    const updatedKeys = new Set(existingKeys);
+    const prevDestEntries = Array.isArray(returnDoc.ingestionDetails?.itemDestinations)
+      ? [...returnDoc.ingestionDetails.itemDestinations]
+      : [];
+    const destMap = new Map(prevDestEntries.map((d) => [String(d.itemKey), d.destination]));
+
+    for (const { key } of itemsToProcess) {
+      updatedKeys.add(key);
+      destMap.set(key, normalizedDestination);
+    }
+
+    const allFreshProcessed = taggedFreshItems.every(({ key }) => updatedKeys.has(key));
+    const distinctDestinations = new Set(Array.from(destMap.values()));
+    const summaryDestination =
+      distinctDestinations.size > 1
+        ? "MIXED"
+        : Array.from(distinctDestinations)[0] || normalizedDestination;
+
     returnDoc.ingestionDetails = {
-      ingestedToStore: true,
+      ingestedToStore: allFreshProcessed,
       ingestedAt: new Date(),
       ingestedBy: userId || null,
       ingestedBranchId: branchObjId,
+      ingestedDestination: summaryDestination,
+      ingestedItemKeys: Array.from(updatedKeys),
+      itemDestinations: Array.from(destMap.entries()).map(([itemKey, dest]) => ({
+        itemKey,
+        destination: dest,
+      })),
     };
     await returnDoc.save({ session });
 

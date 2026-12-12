@@ -129,21 +129,30 @@ export const ingestFreshStockToStore = asyncHandler(async (req, res) => {
     req.headers["x-branch-id"] ||
     req.branchId ||
     req.user?.branch_id;
+  const destination = req.body?.destination || "STOCK_MATRIX";
+  const selectedItemIds = Array.isArray(req.body?.selectedItemIds)
+    ? req.body.selectedItemIds
+    : undefined;
 
   const result = await purchaseReturnService.ingestFreshStockToStore(
     req.params.returnId,
     req.companyId,
     branchId,
     req.workspaceId,
-    req.user?._id
+    req.user?._id,
+    destination,
+    selectedItemIds
   );
 
+  const isScrapBin = String(destination).toUpperCase() === "SCRAP_BIN";
   return res
     .status(200)
     .json(
       new ApiResponse(
         200,
-        "Fresh return stock ingested into store shelf inventory successfully",
+        isScrapBin
+          ? "Fresh return stock moved to scrap bin successfully"
+          : "Fresh return stock ingested into store shelf inventory successfully",
         result
       )
     );
