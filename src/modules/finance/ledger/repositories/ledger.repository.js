@@ -149,6 +149,11 @@ const getLedgerEntries = async (
 
   // Chronological sorting is default for ledgers
   const sort = options.sort || { voucherDate: 1, createdAt: 1 };
+  const isDescSort = Boolean(
+    sort &&
+    typeof sort === "object" &&
+    (sort.voucherDate === -1 || sort.createdAt === -1 || sort._id === -1)
+  );
 
   if (options.all === true) {
     const entries = await Ledger.find(query)
@@ -177,7 +182,8 @@ const getLedgerEntries = async (
           currentBalance = account.openingBalanceType === "cr" ? opBal : -opBal;
         }
         
-        for (const entry of entries) {
+        const orderedForBalance = isDescSort ? [...entries].reverse() : entries;
+        for (const entry of orderedForBalance) {
           if (isAssetOrExpense) {
             currentBalance += (entry.debit || 0) - (entry.credit || 0);
           } else {
@@ -214,11 +220,11 @@ const getLedgerEntries = async (
   const totalCredit = aggregate[0]?.totalCredit || 0;
 
   if (entries.length > 0 && query.accountId) {
-    const firstEntry = entries[0];
+    const anchorEntry = isDescSort ? entries[entries.length - 1] : entries[0];
     const beforeQuery = { ...query };
     beforeQuery.$or = [
-      { voucherDate: { $lt: firstEntry.voucherDate } },
-      { voucherDate: firstEntry.voucherDate, createdAt: { $lt: firstEntry.createdAt } }
+      { voucherDate: { $lt: anchorEntry.voucherDate } },
+      { voucherDate: anchorEntry.voucherDate, createdAt: { $lt: anchorEntry.createdAt } }
     ];
     
     const beforeAgg = await Ledger.aggregate([
@@ -252,7 +258,8 @@ const getLedgerEntries = async (
         }
       }
       
-      for (const entry of entries) {
+      const orderedForBalance = isDescSort ? [...entries].reverse() : entries;
+      for (const entry of orderedForBalance) {
         if (isAssetOrExpense) {
           currentBalance += (entry.debit || 0) - (entry.credit || 0);
         } else {

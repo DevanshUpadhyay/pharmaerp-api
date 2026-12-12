@@ -2304,11 +2304,18 @@ const getIncomingConsignments = async (workspaceId, companyId, query = {}) => {
 
   const filter = { ...baseFilter };
 
-  if (query.status && query.status !== "all") {
-    if (query.status === "PENDING") {
-      filter.inwardStatus = { $in: ["PENDING", null] };
-    } else {
-      filter.inwardStatus = query.status;
+  const statusParam = query.status ? String(query.status).trim() : "PENDING";
+  if (statusParam.toLowerCase() !== "all") {
+    const requested = statusParam
+      .split(",")
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean);
+    if (requested.includes("PENDING")) {
+      filter.inwardStatus = { $in: [...requested, null] };
+    } else if (requested.length > 1) {
+      filter.inwardStatus = { $in: requested };
+    } else if (requested.length === 1) {
+      filter.inwardStatus = requested[0];
     }
   }
 
@@ -2327,7 +2334,7 @@ const getIncomingConsignments = async (workspaceId, companyId, query = {}) => {
       .populate("companyId", "name legalName gstin gstNumber code address phones email")
       .populate("branchId", "name branchCode address")
       .populate("inwardPurchaseBillId", "purchaseBillNo status grandTotal createdAt")
-      .sort({ date: -1, createdAt: -1 })
+      .sort({ createdAt: -1, date: -1, _id: -1 })
       .skip(skip)
       .limit(limit)
       .lean(),
