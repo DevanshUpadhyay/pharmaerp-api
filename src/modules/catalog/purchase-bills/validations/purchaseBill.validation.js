@@ -63,6 +63,20 @@ export const createPurchaseBillSchema = Joi.object({
   grandTotal: Joi.number().min(0).required(),
   amountPaid: Joi.number().min(0).default(0),
   amountDue: Joi.number().min(0).default(0),
+  paymentMode: Joi.string()
+    .valid("CREDIT", "CASH", "UPI", "BANK", "SPLIT")
+    .default("CREDIT"),
+  paymentStatus: Joi.string()
+    .valid("UNPAID", "PARTIAL", "PAID")
+    .default("UNPAID"),
+  paymentSplits: Joi.object({
+    cash: Joi.number().min(0).default(0),
+    upi: Joi.number().min(0).default(0),
+    bank: Joi.number().min(0).default(0),
+    creditNote: Joi.number().min(0).default(0),
+  })
+    .allow(null)
+    .optional(),
 
   gstSlabs: Joi.array().items(gstSlabSchema).default([]),
 

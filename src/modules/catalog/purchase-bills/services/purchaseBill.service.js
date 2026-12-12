@@ -19,6 +19,168 @@ import SalesInvoice from "../../../sales/invoices/models/invoice.model.js";
 import CreditNote from "../../../sales/credit-notes/models/creditNote.model.js";
 import CustomerCreditTransaction from "../../../parties/customers/models/customerCreditTransaction.model.js";
 import { CREDIT_NOTE_STATUS } from "../../../sales/credit-notes/constants/creditNote.constant.js";
+import BranchCash from "../../../finance/treasury/cash-management/branch-cash/models/branchCash.model.js";
+import branchCashRepository from "../../../finance/treasury/cash-management/branch-cash/repositories/branchCash.repository.js";
+import cashTransactionRepository from "../../../finance/treasury/cash-management/cash-transactions/repositories/cashTransaction.repository.js";
+import BankAccount from "../../../finance/treasury/bank-management/bank-accounts/models/bankAccount.model.js";
+import bankTransactionService from "../../../finance/treasury/bank-management/bank-transactions/services/bankTransaction.service.js";
+
+const roundCurrency = (val) => Math.round((Number(val) || 0) * 100) / 100;
+
+const normalizePaymentMode = (mode) => {
+  const upper = String(mode || "").trim().toUpperCase();
+  if (upper === "CASH") return "CASH";
+  if (upper === "UPI") return "UPI";
+  if (["BANK", "CARD", "CHEQUE", "NEFT", "RTGS", "IMPS"].includes(upper)) return "BANK";
+  if (upper === "SPLIT") return "SPLIT";
+  return "CREDIT";
+};
+
+const extractInvoicePaymentBreakdown = (invoice) => {
+  const grandTotal = Math.max(0, roundCurrency(invoice?.grandTotal || 0));
+  const rawMethod = String(invoice?.paymentMethod || "").trim();
+  const upperMethod = rawMethod.toUpperCase();
+  const splits = { cash: 0, upi: 0, bank: 0, creditNote: 0 };
+
+  if (Array.isArray(invoice?.payments)) {
+    for (const p of invoice.payments) {
+      const amt = Math.max(0, Number(p?.amount) || 0);
+      if (amt <= 0) continue;
+      const pType = String(p?.paymentType || "").trim().toUpperCase();
+      if (pType === "CASH") splits.cash = roundCurrency(splits.cash + amt);
+      else if (pType === "UPI") splits.upi = roundCurrency(splits.upi + amt);
+      else if (["BANK", "CARD", "CHEQUE", "NEFT", "RTGS", "IMPS"].includes(pType)) {
+        splits.bank = roundCurrency(splits.bank + amt);
+      } else if (["CREDITNOTE", "CREDIT_NOTE", "CREDIT NOTE", "ADVANCE"].includes(pType)) {
+        splits.creditNote = roundCurrency(splits.creditNote + amt);
+      }
+    }
+  }
+
+  const creditPaidAmount = Math.max(0, roundCurrency(invoice?.creditPaidAmount || 0));
+  const creditNoteTotal = Math.max(0, roundCurrency(invoice?.creditNoteTotal || 0));
+  const splitLegsSum = roundCurrency(splits.cash + splits.upi + splits.bank + splits.creditNote);
+
+  let paidAmount = 0;
+  let paymentMode = "CREDIT";
+
+  if (upperMethod === "SPLIT" || splitLegsSum > 0) {
+    paidAmount = Math.min(grandTotal, roundCurrency(splitLegsSum + creditPaidAmount));
+    if (invoice?.creditStatus === "SETTLED" && paidAmount < grandTotal) {
+      paidAmount = grandTotal;
+    }
+    const positiveModes = [
+      splits.cash > 0 ? "CASH" : null,
+      splits.upi > 0 ? "UPI" : null,
+      splits.bank > 0 ? "BANK" : null,
+    ].filter(Boolean);
+    if (positiveModes.length > 1 || (upperMethod === "SPLIT" && paidAmount > 0)) {
+      paymentMode = "SPLIT";
+    } else if (positiveModes.length === 1) {
+      paymentMode = positiveModes[0];
+    } else if (creditPaidAmount > 0) {
+      paymentMode = "CASH";
+    }
+  } else if (["CASH", "UPI", "BANK", "CARD", "CHEQUE", "NEFT", "RTGS", "IMPS"].includes(upperMethod)) {
+    paymentMode = normalizePaymentMode(upperMethod);
+    paidAmount = grandTotal;
+    if (paymentMode === "CASH") splits.cash = grandTotal;
+    else if (paymentMode === "UPI") splits.upi = grandTotal;
+    else if (paymentMode === "BANK") splits.bank = grandTotal;
+  } else {
+    const creditSettled = roundCurrency(creditPaidAmount + creditNoteTotal);
+    if (invoice?.creditStatus === "SETTLED" || (invoice?.status === "Paid" && upperMethod !== "CREDIT")) {
+      paidAmount = grandTotal;
+      paymentMode = "CASH";
+      if (creditNoteTotal > 0) splits.creditNote = Math.min(grandTotal, creditNoteTotal);
+      splits.cash = Math.max(0, roundCurrency(grandTotal - splits.creditNote));
+    } else if (creditSettled > 0) {
+      paidAmount = Math.min(grandTotal, creditSettled);
+      paymentMode = "CASH";
+      if (creditNoteTotal > 0) splits.creditNote = Math.min(paidAmount, creditNoteTotal);
+      if (creditPaidAmount > 0) splits.cash = Math.min(creditPaidAmount, roundCurrency(paidAmount - splits.creditNote));
+    }
+  }
+
+  let amountDue = Math.max(0, roundCurrency(grandTotal - paidAmount));
+  let paymentStatus = "UNPAID";
+  if (grandTotal > 0 && amountDue <= 0.01) {
+    paidAmount = grandTotal;
+    amountDue = 0;
+    paymentStatus = "PAID";
+  } else if (paidAmount > 0) {
+    paymentStatus = "PARTIAL";
+  }
+
+  return {
+    paymentMethod: rawMethod || paymentMode,
+    paymentMode,
+    paymentStatus,
+    paidAmount,
+    amountDue,
+    paymentSplits: splits,
+  };
+};
+
+const normalizePurchasePaymentFields = ({
+  grandTotal = 0,
+  amountPaid = 0,
+  amountDue,
+  paymentMode,
+  paymentStatus,
+  paymentSplits,
+} = {}) => {
+  const total = Math.max(0, roundCurrency(grandTotal));
+  const paid = Math.max(0, roundCurrency(amountPaid));
+  const due =
+    amountDue !== undefined
+      ? Math.max(0, roundCurrency(amountDue))
+      : Math.max(0, roundCurrency(total - paid));
+
+  let resolvedMode = normalizePaymentMode(paymentMode);
+  if (paid > 0 && resolvedMode === "CREDIT") {
+    resolvedMode = "CASH";
+  } else if (paid <= 0 && !paymentMode) {
+    resolvedMode = "CREDIT";
+  }
+
+  let resolvedStatus = paymentStatus;
+  if (!["UNPAID", "PARTIAL", "PAID"].includes(resolvedStatus)) {
+    resolvedStatus = "UNPAID";
+  }
+  if (total > 0 && due <= 0.01 && paid > 0) {
+    resolvedStatus = "PAID";
+  } else if (paid > 0) {
+    resolvedStatus = "PARTIAL";
+  } else {
+    resolvedStatus = "UNPAID";
+  }
+
+  const normalizedSplits = {
+    cash: roundCurrency(paymentSplits?.cash || 0),
+    upi: roundCurrency(paymentSplits?.upi || 0),
+    bank: roundCurrency(paymentSplits?.bank || 0),
+    creditNote: roundCurrency(paymentSplits?.creditNote || 0),
+  };
+
+  if (
+    resolvedMode !== "SPLIT" &&
+    paid > 0 &&
+    normalizedSplits.cash + normalizedSplits.upi + normalizedSplits.bank + normalizedSplits.creditNote === 0
+  ) {
+    if (resolvedMode === "CASH") normalizedSplits.cash = paid;
+    else if (resolvedMode === "UPI") normalizedSplits.upi = paid;
+    else if (resolvedMode === "BANK") normalizedSplits.bank = paid;
+  }
+
+  return {
+    amountPaid: paid,
+    amountDue: due,
+    paymentMode: resolvedMode,
+    paymentStatus: resolvedStatus,
+    paymentSplits: normalizedSplits,
+  };
+};
 
 const formatExpiry = (val) => {
   if (!val) return "";
@@ -146,6 +308,9 @@ const createPurchaseBill = async (workspaceId, companyId, userId, payload) => {
     grandTotal,
     amountPaid = 0,
     amountDue,
+    paymentMode,
+    paymentStatus,
+    paymentSplits,
     gstSlabs,
     supplierInvoiceNo,
   } = payload;
@@ -254,8 +419,14 @@ const createPurchaseBill = async (workspaceId, companyId, userId, payload) => {
     taxableAfterExtraDisc: taxableAfterExtraDisc || 0,
     totalGst: totalGst || 0,
     grandTotal: grandTotal || 0,
-    amountPaid: amountPaid || 0,
-    amountDue: amountDue !== undefined ? amountDue : ((grandTotal || 0) - (amountPaid || 0)),
+    ...normalizePurchasePaymentFields({
+      grandTotal,
+      amountPaid,
+      amountDue,
+      paymentMode,
+      paymentStatus,
+      paymentSplits,
+    }),
     status: payload.status || "CONFIRMED",
     createdBy: userId,
     isInterCompany: Boolean(payload.isInterCompany || payload.originSaleInvoiceId),
@@ -318,6 +489,9 @@ const updatePurchaseBill = async (billId, workspaceId, companyId, userId, payloa
     grandTotal,
     amountPaid = 0,
     amountDue,
+    paymentMode,
+    paymentStatus,
+    paymentSplits,
     gstSlabs,
     supplierInvoiceNo,
   } = payload;
@@ -360,8 +534,14 @@ const updatePurchaseBill = async (billId, workspaceId, companyId, userId, payloa
       taxableAfterExtraDisc: taxableAfterExtraDisc || 0,
       totalGst: totalGst || 0,
       grandTotal: grandTotal || 0,
-      amountPaid: amountPaid || 0,
-      amountDue: amountDue !== undefined ? amountDue : ((grandTotal || 0) - (amountPaid || 0)),
+      ...normalizePurchasePaymentFields({
+        grandTotal,
+        amountPaid,
+        amountDue,
+        paymentMode,
+        paymentStatus,
+        paymentSplits,
+      }),
       gstSlabs: gstSlabs || [],
     }
   );
@@ -630,26 +810,199 @@ const ingestPurchaseBill = async (billId, workspaceId, companyId, branchId, user
         });
       }
 
-      lines.push({
-        accountId: supplier.ledgerAccountId.toString(),
-        debit: 0,
-        credit: bill.amountDue !== undefined ? bill.amountDue : bill.grandTotal,
-        narration: `Purchase from supplier for bill ${bill.purchaseBillNo}`,
-      });
+      const supplierDueAmount =
+        bill.amountDue !== undefined
+          ? Math.max(0, Number(bill.amountDue))
+          : Math.max(0, Number(bill.grandTotal || 0) - Number(bill.amountPaid || 0));
 
+      const paymentLegs = [];
       if (bill.amountPaid && bill.amountPaid > 0) {
-        let paymentAccount = await Account.findOne({ workspaceId, companyId, accountCode: "CASH" }) 
-                          || await Account.findOne({ workspaceId, companyId, accountCategory: "CASH" });
-        if (paymentAccount) {
-          lines.push({
-            accountId: paymentAccount._id.toString(),
-            debit: 0,
-            credit: bill.amountPaid,
-            narration: `Advance payment for bill ${bill.purchaseBillNo}`,
-          });
+        const splits = bill.paymentSplits || {};
+        if (bill.paymentMode === "SPLIT") {
+          if (Number(splits.cash) > 0) paymentLegs.push({ mode: "CASH", amount: Number(splits.cash) });
+          if (Number(splits.upi) > 0) paymentLegs.push({ mode: "UPI", amount: Number(splits.upi) });
+          if (Number(splits.bank) > 0) paymentLegs.push({ mode: "BANK", amount: Number(splits.bank) });
+          const allocated = paymentLegs.reduce((sum, l) => sum + l.amount, 0) + Number(splits.creditNote || 0);
+          const remainder = roundCurrency(Number(bill.amountPaid) - allocated);
+          if (remainder > 0.01) {
+            paymentLegs.push({ mode: "CASH", amount: remainder });
+          }
         } else {
-          // Fallback to avoid out-of-balance if Cash account is missing
-          lines[lines.length - 1].credit += bill.amountPaid;
+          paymentLegs.push({
+            mode: bill.paymentMode || "CASH",
+            amount: Number(bill.amountPaid),
+          });
+        }
+      }
+
+      let treasurySettledAmount = 0;
+      const fallbackPaymentLegs = [];
+      const paymentVoucherDate = bill.invoiceDate
+        ? new Date(bill.invoiceDate)
+        : (bill.createdAt || new Date());
+
+      for (const leg of paymentLegs) {
+        const modeUpper = String(leg.mode || "CASH").toUpperCase();
+        let handledByTreasury = false;
+
+        if (modeUpper === "CASH") {
+          try {
+            const branchCash =
+              (effectiveBranchId
+                ? await BranchCash.findOne({ workspaceId, companyId, branchId: effectiveBranchId, isActive: true })
+                : null) ||
+              (await BranchCash.findOne({ workspaceId, companyId, isActive: true }));
+
+            if (branchCash && branchCash.ledgerAccountId) {
+              const decomposedDenoms = branchCashRepository.decomposeCashAmount(leg.amount);
+              await branchCashRepository.deductRunningCash(
+                branchCash.branchId,
+                companyId,
+                leg.amount,
+                decomposedDenoms,
+                [],
+                userId
+              );
+
+              const cashJv = await journalVoucherService.createJournalVoucher(workspaceId, companyId, userId, {
+                lines: [
+                  {
+                    accountId: supplier.ledgerAccountId.toString(),
+                    debit: leg.amount,
+                    credit: 0,
+                    narration: `Cash payment for bill ${bill.purchaseBillNo}`,
+                  },
+                  {
+                    accountId: branchCash.ledgerAccountId.toString(),
+                    debit: 0,
+                    credit: leg.amount,
+                    narration: `Cash paid for bill ${bill.purchaseBillNo}`,
+                  },
+                ],
+                voucherDate: paymentVoucherDate,
+                voucherType: VOUCHER_TYPE.PAYMENT,
+                referenceNumber: bill.purchaseBillNo,
+                narration: `Cash payment for Purchase Bill ${bill.purchaseBillNo}`,
+                status: VOUCHER_STATUS.POSTED,
+              });
+
+              try {
+                const txNumber = await cashTransactionRepository.getNextTransactionNumber(companyId, workspaceId);
+                await cashTransactionRepository.createCashTransaction({
+                  workspaceId,
+                  companyId,
+                  transactionNumber: txNumber,
+                  transactionDate: paymentVoucherDate,
+                  branchId: branchCash.branchId,
+                  cashPartition: "running",
+                  transactionType: "CASH_OUT",
+                  direction: "DEBIT",
+                  amount: leg.amount,
+                  referenceNumber: bill.purchaseBillNo,
+                  narration: `Cash paid for Purchase Bill ${bill.purchaseBillNo}`,
+                  counterpartyAccountId: supplier.ledgerAccountId,
+                  journalVoucherId: cashJv?._id || null,
+                  denominations: decomposedDenoms,
+                  status: "POSTED",
+                  postedAt: new Date(),
+                  postedBy: userId,
+                  createdBy: userId,
+                });
+              } catch (ctRecordErr) {
+                console.warn("[Purchase Ingest] CashTransaction record skipped:", ctRecordErr?.message);
+              }
+
+              treasurySettledAmount = roundCurrency(treasurySettledAmount + leg.amount);
+              handledByTreasury = true;
+            }
+          } catch (cashErr) {
+            console.warn("[Purchase Ingest] BranchCash deduction fallback:", cashErr?.message);
+          }
+        } else if (modeUpper === "UPI" || modeUpper === "BANK") {
+          try {
+            const bankAccount =
+              (await BankAccount.findOne({
+                workspaceId,
+                companyId,
+                isDeleted: false,
+                isActive: true,
+                isPrimary: true,
+              })) ||
+              (await BankAccount.findOne({
+                workspaceId,
+                companyId,
+                isDeleted: false,
+                isActive: true,
+              }));
+
+            if (bankAccount && bankAccount.ledgerAccountId) {
+              await bankTransactionService.createBankTransaction(workspaceId, companyId, userId, {
+                transactionDate: paymentVoucherDate,
+                bankAccountId: bankAccount._id,
+                transactionType: modeUpper === "UPI" ? "UPI" : "WITHDRAWAL",
+                paymentMode: modeUpper === "UPI" ? "UPI" : "OTHER",
+                direction: "DEBIT",
+                amount: leg.amount,
+                referenceNumber: bill.purchaseBillNo,
+                narration: `Payment (${modeUpper}) for bill ${bill.purchaseBillNo}`,
+                counterpartyAccountId: supplier.ledgerAccountId.toString(),
+                status: "POSTED",
+              });
+
+              treasurySettledAmount = roundCurrency(treasurySettledAmount + leg.amount);
+              handledByTreasury = true;
+            }
+          } catch (bankErr) {
+            console.warn(`[Purchase Ingest] Bank/UPI (${modeUpper}) deduction fallback:`, bankErr?.message);
+          }
+        }
+
+        if (!handledByTreasury) {
+          fallbackPaymentLegs.push(leg);
+        }
+      }
+
+      const supplierCreditTotal = roundCurrency(supplierDueAmount + treasurySettledAmount);
+      let supplierCreditLineIndex = -1;
+      if (supplierCreditTotal > 0) {
+        supplierCreditLineIndex = lines.length;
+        lines.push({
+          accountId: supplier.ledgerAccountId.toString(),
+          debit: 0,
+          credit: supplierCreditTotal,
+          narration: `Purchase from supplier for bill ${bill.purchaseBillNo}`,
+        });
+      }
+
+      if (fallbackPaymentLegs.length > 0) {
+        let unallocatedPaid = 0;
+        for (const leg of fallbackPaymentLegs) {
+          const paymentAccount = await resolveCompanyPaymentAccount(workspaceId, companyId, leg.mode);
+          if (paymentAccount) {
+            lines.push({
+              accountId: paymentAccount._id.toString(),
+              debit: 0,
+              credit: leg.amount,
+              narration: `Payment (${leg.mode}) for bill ${bill.purchaseBillNo}`,
+            });
+          } else {
+            unallocatedPaid = roundCurrency(unallocatedPaid + leg.amount);
+          }
+        }
+
+        if (unallocatedPaid > 0) {
+          if (supplierCreditLineIndex >= 0) {
+            lines[supplierCreditLineIndex].credit = roundCurrency(
+              lines[supplierCreditLineIndex].credit + unallocatedPaid
+            );
+          } else {
+            lines.push({
+              accountId: supplier.ledgerAccountId.toString(),
+              debit: 0,
+              credit: unallocatedPaid,
+              narration: `Purchase from supplier for bill ${bill.purchaseBillNo}`,
+            });
+          }
         }
       }
 
@@ -2075,6 +2428,8 @@ const getIncomingConsignments = async (workspaceId, companyId, query = {}) => {
       };
     });
 
+    const paymentInfo = extractInvoicePaymentBreakdown(doc);
+
     return {
       _id: doc._id,
       invoiceNo: doc.invoiceNo,
@@ -2100,6 +2455,7 @@ const getIncomingConsignments = async (workspaceId, companyId, query = {}) => {
       schemeDiscount: doc.schemeDiscount || 0,
       tax: doc.tax || 0,
       grandTotal: doc.grandTotal || 0,
+      ...paymentInfo,
       itemCount: (doc.items || []).length,
       items: doc.items || [],
       inwardStatus: doc.inwardStatus || "PENDING",
@@ -2220,6 +2576,7 @@ const acceptIncomingConsignment = async (
   });
 
   // 4. Create Purchase Bill in DRAFT status (un-ingested so user can review/edit first)
+  const paymentBreakdown = extractInvoicePaymentBreakdown(invoice);
   const billPayload = {
     supplierId: supplier._id,
     branchId: resolvedBranchId,
@@ -2234,8 +2591,11 @@ const acceptIncomingConsignment = async (
     taxableAfterExtraDisc: invoice.subtotal || 0,
     totalGst: invoice.tax || 0,
     grandTotal: invoice.grandTotal || 0,
-    amountPaid: 0,
-    amountDue: invoice.grandTotal || 0,
+    amountPaid: paymentBreakdown.paidAmount,
+    amountDue: paymentBreakdown.amountDue,
+    paymentMode: paymentBreakdown.paymentMode,
+    paymentStatus: paymentBreakdown.paymentStatus,
+    paymentSplits: paymentBreakdown.paymentSplits,
     status: "DRAFT",
     isInterCompany: true,
     originSaleInvoiceId: invoice._id,
@@ -2348,6 +2708,8 @@ const purchaseBillService = {
   getIncomingConsignments,
   acceptIncomingConsignment,
   rejectIncomingConsignment,
+  extractInvoicePaymentBreakdown,
+  normalizePurchasePaymentFields,
 };
 
 export default purchaseBillService;

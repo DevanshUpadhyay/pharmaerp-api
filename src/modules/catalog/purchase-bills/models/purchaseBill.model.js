@@ -95,6 +95,22 @@ const purchaseBillSchema = new mongoose.Schema(
     grandTotal: { type: Number, default: 0 },
     amountPaid: { type: Number, default: 0 },
     amountDue: { type: Number, default: 0 },
+    paymentMode: {
+      type: String,
+      enum: ["CREDIT", "CASH", "UPI", "BANK", "SPLIT"],
+      default: "CREDIT",
+    },
+    paymentStatus: {
+      type: String,
+      enum: ["UNPAID", "PARTIAL", "PAID"],
+      default: "UNPAID",
+    },
+    paymentSplits: {
+      cash: { type: Number, default: 0 },
+      upi: { type: Number, default: 0 },
+      bank: { type: Number, default: 0 },
+      creditNote: { type: Number, default: 0 },
+    },
 
     gstSlabs: [gstSlabSchema],
 
