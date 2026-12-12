@@ -1429,6 +1429,366 @@ export const syncCreditNoteDocument = async (returnDoc, creditNoteNoToSet) => {
 };
 
 /**
+ * Compute normalized line items, tax breakdown, GST slabs, and totals for a Purchase Return
+ */
+const computePurchaseReturnTotalsAndItems = (items = [], { isIgst = false } = {}) => {
+  let taxableSubtotal = 0;
+  let totalGst = 0;
+  const slabMap = new Map();
+  const processedItems = [];
+
+  for (const item of items) {
+    const {
+      productId,
+      productName,
+      pack,
+      batchId,
+      batchNo,
+      expiry,
+      purchaseBillId,
+      purchaseBillNo,
+      purchaseBillDate,
+      sourceBin = "SELLABLE",
+      returnQty,
+      rate,
+      schemeDiscountPct = 0,
+      discountPct = 0,
+      conditionDiscountPct = 0,
+      gstPct = 0,
+    } = item;
+
+    const qty = Number(returnQty);
+    if (isNaN(qty) || qty <= 0) {
+      throw new ApiError(400, `Invalid return quantity for batch ${batchNo}`);
+    }
+
+    const itemRate = Number(rate || 0);
+    const schPct = Number(schemeDiscountPct || 0);
+    const disc = Number(discountPct || 0);
+    const condDisc = Number(conditionDiscountPct || 0);
+    const lineGross = qty * itemRate;
+    const afterScheme = lineGross - lineGross * (schPct / 100);
+    const afterTradeDisc = afterScheme - afterScheme * (disc / 100);
+    const lineTaxable = Number(
+      Math.max(0, afterTradeDisc - afterTradeDisc * (condDisc / 100)).toFixed(2)
+    );
+
+    const taxRate = Number(gstPct || 0);
+    const lineTax = Number(((lineTaxable * taxRate) / 100).toFixed(2));
+    const halfTax = Number((lineTax / 2).toFixed(2));
+
+    const cgstAmt = isIgst ? 0 : halfTax;
+    const sgstAmt = isIgst ? 0 : Number((lineTax - halfTax).toFixed(2));
+    const igstAmt = isIgst ? lineTax : 0;
+    const lineTotal = Number((lineTaxable + lineTax).toFixed(2));
+
+    taxableSubtotal += lineTaxable;
+    totalGst += lineTax;
+
+    if (!slabMap.has(taxRate)) {
+      slabMap.set(taxRate, {
+        gstPct: taxRate,
+        taxable: 0,
+        cgstAmt: 0,
+        sgstAmt: 0,
+        igstAmt: 0,
+        totalTax: 0,
+      });
+    }
+    const slab = slabMap.get(taxRate);
+    slab.taxable += lineTaxable;
+    slab.cgstAmt += cgstAmt;
+    slab.sgstAmt += sgstAmt;
+    slab.igstAmt += igstAmt;
+    slab.totalTax += lineTax;
+
+    processedItems.push({
+      productId,
+      productName: productName || "",
+      pack: pack || "",
+      batchId,
+      batchNo: stripBatchTags(batchNo || ""),
+      expiry: formatExpiry(expiry),
+      purchaseBillId: purchaseBillId || null,
+      purchaseBillNo: purchaseBillNo || "",
+      purchaseBillDate: purchaseBillDate || "",
+      sourceBin,
+      isIncoming: Boolean(item.isIncoming),
+      sourceBranchId: item.sourceBranchId || null,
+      sourceTransferOrderNo: item.sourceTransferOrderNo || "",
+      sourceTransferOrderId: item.sourceTransferOrderId || null,
+      subSupplierId: item.subSupplierId || null,
+      subSupplierName: item.subSupplierName || "",
+      subSupplierGst: item.subSupplierGst || "",
+      returnQty: qty,
+      rate: itemRate,
+      schemeDiscountPct: schPct,
+      discountPct: disc,
+      conditionDiscountPct: condDisc,
+      taxableAmount: lineTaxable,
+      gstPct: taxRate,
+      cgstAmt,
+      sgstAmt,
+      igstAmt,
+      totalGst: lineTax,
+      totalAmount: lineTotal,
+    });
+  }
+
+  taxableSubtotal = Number(taxableSubtotal.toFixed(2));
+  totalGst = Number(totalGst.toFixed(2));
+  const rawGrandTotal = taxableSubtotal + totalGst;
+  const grandTotal = Math.round(rawGrandTotal);
+  const roundOff = Number((grandTotal - rawGrandTotal).toFixed(2));
+
+  const gstSlabs = Array.from(slabMap.values()).map((s) => ({
+    gstPct: s.gstPct,
+    taxable: Number(s.taxable.toFixed(2)),
+    cgstAmt: Number(s.cgstAmt.toFixed(2)),
+    sgstAmt: Number(s.sgstAmt.toFixed(2)),
+    igstAmt: Number(s.igstAmt.toFixed(2)),
+    totalTax: Number(s.totalTax.toFixed(2)),
+  }));
+
+  return {
+    processedItems,
+    gstSlabs,
+    taxableSubtotal,
+    totalGst,
+    roundOff,
+    grandTotal,
+  };
+};
+
+const derivePurchaseReturnMotive = (items = [], fallback = RETURN_MOTIVE.SELLABLE) => {
+  if (!Array.isArray(items) || items.length === 0) return fallback;
+  const motives = new Set(
+    items.map((it) => {
+      if (it.sourceBin === "SCRAP_EXPIRED") return RETURN_MOTIVE.EXPIRED;
+      if (it.sourceBin === "SCRAP_BROKEN") return RETURN_MOTIVE.BROKEN;
+      return RETURN_MOTIVE.SELLABLE;
+    })
+  );
+  if (motives.size > 1) return RETURN_MOTIVE.MIXED;
+  return Array.from(motives)[0] || fallback;
+};
+
+/**
+ * Adjust Batch & ProductFacility inventory by signed return qty delta:
+ * - qtyDelta > 0 deducts additional units from sourceBin
+ * - qtyDelta < 0 restores |qtyDelta| units back to sourceBin
+ */
+const applyBatchAndFacilityStockDelta = async ({
+  workspaceId,
+  branchId,
+  item,
+  qtyDelta,
+  session,
+}) => {
+  const delta = Number(qtyDelta || 0);
+  if (!delta) return;
+
+  const sourceBin = item.sourceBin || "SELLABLE";
+  const productObjId = item.productId?._id || item.productId;
+  const batchObjId = item.batchId?._id || item.batchId;
+
+  if (delta < 0) {
+    const restoreQty = Math.abs(delta);
+    if (sourceBin === "SELLABLE") {
+      await Batch.updateOne({ _id: batchObjId }, { $inc: { batchQty: restoreQty } }, { session });
+      await ProductFacility.updateOne(
+        { workspaceId, facility_id: branchId, product_id: productObjId },
+        { $inc: { total_qty_available: restoreQty, qoh: restoreQty, atp: restoreQty } },
+        { session }
+      );
+    } else if (sourceBin === "SCRAP_EXPIRED") {
+      await Batch.updateOne(
+        { _id: batchObjId },
+        { $inc: { expiredQty: restoreQty, scrapQty: restoreQty } },
+        { session }
+      );
+      await ProductFacility.updateOne(
+        { workspaceId, facility_id: branchId, product_id: productObjId },
+        { $inc: { expiredQty: restoreQty, scrapQty: restoreQty } },
+        { session }
+      );
+    } else if (sourceBin === "SCRAP_FRESH") {
+      await Batch.updateOne({ _id: batchObjId }, { $inc: { scrapQty: restoreQty } }, { session });
+      await ProductFacility.updateOne(
+        { workspaceId, facility_id: branchId, product_id: productObjId },
+        { $inc: { scrapQty: restoreQty } },
+        { session }
+      );
+    } else if (sourceBin === "SCRAP_BROKEN") {
+      await Batch.updateOne(
+        { _id: batchObjId },
+        { $inc: { brokenQty: restoreQty, scrapQty: restoreQty } },
+        { session }
+      );
+      await ProductFacility.updateOne(
+        { workspaceId, facility_id: branchId, product_id: productObjId },
+        { $inc: { brokenQty: restoreQty, scrapQty: restoreQty } },
+        { session }
+      );
+    }
+    return;
+  }
+
+  // delta > 0: Deduct additional units from batch & facility
+  const batchDoc = await Batch.findById(batchObjId).session(session);
+  if (!batchDoc) {
+    throw new ApiError(404, `Batch ${item.batchNo || batchObjId} not found`);
+  }
+
+  if (sourceBin === "SELLABLE") {
+    if ((batchDoc.batchQty || 0) < delta) {
+      if ((batchDoc.scrapQty || 0) >= delta) {
+        await Batch.updateOne({ _id: batchObjId }, { $inc: { scrapQty: -delta } }, { session });
+        await ProductFacility.updateOne(
+          { workspaceId, facility_id: branchId, product_id: productObjId },
+          { $inc: { scrapQty: -delta } },
+          { session }
+        );
+      } else {
+        throw new ApiError(
+          400,
+          `Insufficient shelf stock for batch ${item.batchNo}. Available: ${batchDoc.batchQty}, Requested: ${delta}`
+        );
+      }
+    } else {
+      await Batch.updateOne({ _id: batchObjId }, { $inc: { batchQty: -delta } }, { session });
+      await ProductFacility.updateOne(
+        { workspaceId, facility_id: branchId, product_id: productObjId },
+        { $inc: { total_qty_available: -delta, qoh: -delta, atp: -delta } },
+        { session }
+      );
+    }
+  } else if (sourceBin === "SCRAP_FRESH") {
+    const availableScrap = batchDoc.scrapQty || 0;
+    if (availableScrap < delta) {
+      if ((batchDoc.batchQty || 0) >= delta) {
+        await Batch.updateOne({ _id: batchObjId }, { $inc: { batchQty: -delta } }, { session });
+        await ProductFacility.updateOne(
+          { workspaceId, facility_id: branchId, product_id: productObjId },
+          { $inc: { total_qty_available: -delta, qoh: -delta, atp: -delta } },
+          { session }
+        );
+      } else {
+        throw new ApiError(
+          400,
+          `Insufficient scrap stock for batch ${item.batchNo}. Available: ${availableScrap}, Requested: ${delta}`
+        );
+      }
+    } else {
+      await Batch.updateOne({ _id: batchObjId }, { $inc: { scrapQty: -delta } }, { session });
+      await ProductFacility.updateOne(
+        { workspaceId, facility_id: branchId, product_id: productObjId },
+        { $inc: { scrapQty: -delta } },
+        { session }
+      );
+    }
+  } else if (sourceBin === "SCRAP_EXPIRED") {
+    const availableScrap = Math.max(batchDoc.expiredQty || 0, batchDoc.scrapQty || 0);
+    if (availableScrap < delta) {
+      if ((batchDoc.batchQty || 0) >= delta) {
+        await Batch.updateOne({ _id: batchObjId }, { $inc: { batchQty: -delta } }, { session });
+        await ProductFacility.updateOne(
+          { workspaceId, facility_id: branchId, product_id: productObjId },
+          { $inc: { total_qty_available: -delta, qoh: -delta, atp: -delta } },
+          { session }
+        );
+      } else {
+        throw new ApiError(
+          400,
+          `Insufficient expired scrap stock for batch ${item.batchNo}. Available: ${availableScrap}, Requested: ${delta}`
+        );
+      }
+    } else {
+      const expDec = Math.min(batchDoc.expiredQty || 0, delta);
+      await Batch.updateOne(
+        { _id: batchObjId },
+        { $inc: { expiredQty: -expDec, scrapQty: -delta } },
+        { session }
+      );
+      await ProductFacility.updateOne(
+        { workspaceId, facility_id: branchId, product_id: productObjId },
+        { $inc: { expiredQty: -expDec, scrapQty: -delta } },
+        { session }
+      );
+    }
+  } else if (sourceBin === "SCRAP_BROKEN") {
+    const availableBroken = Math.max(batchDoc.brokenQty || 0, batchDoc.scrapQty || 0);
+    if (availableBroken < delta) {
+      if ((batchDoc.batchQty || 0) >= delta) {
+        await Batch.updateOne({ _id: batchObjId }, { $inc: { batchQty: -delta } }, { session });
+        await ProductFacility.updateOne(
+          { workspaceId, facility_id: branchId, product_id: productObjId },
+          { $inc: { total_qty_available: -delta, qoh: -delta, atp: -delta } },
+          { session }
+        );
+      } else {
+        throw new ApiError(
+          400,
+          `Insufficient broken scrap stock for batch ${item.batchNo}. Available: ${availableBroken}, Requested: ${delta}`
+        );
+      }
+    } else {
+      const brkDec = Math.min(batchDoc.brokenQty || 0, delta);
+      await Batch.updateOne(
+        { _id: batchObjId },
+        { $inc: { brokenQty: -brkDec, scrapQty: -delta } },
+        { session }
+      );
+      await ProductFacility.updateOne(
+        { workspaceId, facility_id: branchId, product_id: productObjId },
+        { $inc: { brokenQty: -brkDec, scrapQty: -delta } },
+        { session }
+      );
+    }
+  }
+};
+
+const syncPurchaseReturnGstLedgerEntry = async ({
+  workspaceId,
+  companyId,
+  branchId,
+  supplierId,
+  supplier,
+  returnDoc,
+  isIgst = false,
+  replaceExisting = false,
+}) => {
+  if (!returnDoc?._id) return;
+  if (replaceExisting) {
+    await gstLedgerRepository.deleteGstLedgerEntriesByVoucherId(returnDoc._id);
+  }
+  const taxableSubtotal = Number(returnDoc.taxableSubtotal || 0);
+  const totalGst = Number(returnDoc.totalGst || 0);
+  const grandTotal = Number(returnDoc.grandTotal || 0);
+  const halfGst = totalGst / 2;
+  const refDocNo = returnDoc.creditNoteNo || returnDoc.debitNoteNo || returnDoc.returnNo;
+  const isCN = Boolean(returnDoc.creditNoteNo || returnDoc.settlementType === SETTLEMENT_TYPE.CREDIT_NOTE);
+
+  await gstLedgerRepository.createGstLedgerEntry({
+    workspaceId,
+    companyId,
+    branchId,
+    partyId: supplierId,
+    voucherId: returnDoc._id,
+    voucherNumber: refDocNo,
+    voucherDate: returnDoc.returnDate,
+    gstType: "GSTR-2",
+    groupDescription: isCN ? "CDNR - Credit Note" : "CDNR - Debit Note",
+    taxableAmount: -taxableSubtotal,
+    cgst: isIgst ? 0 : -halfGst,
+    sgst: isIgst ? 0 : -halfGst,
+    igst: isIgst ? -totalGst : 0,
+    totalAmount: -grandTotal,
+    narration: `Purchase Return ${isCN ? "Credit Note #" : "Debit Note #"}${refDocNo} to ${supplier?.businessName || supplier?.name || "Supplier"}`,
+  });
+};
+
+/**
  * Create a new Purchase Return & issue Debit Note (Atomic Transaction)
  */
 const createPurchaseReturn = async (
@@ -1528,125 +1888,14 @@ const createPurchaseReturn = async (
   const isInterCompany = Boolean(payload.isInterCompany) || Boolean(interCompanyDest);
 
   // 3. Process line items & calculate taxes
-  let taxableSubtotal = 0;
-  let totalGst = 0;
-  const slabMap = new Map();
-
-  const processedItems = [];
-
-  for (const item of items) {
-    const {
-      productId,
-      productName,
-      pack,
-      batchId,
-      batchNo,
-      expiry,
-      purchaseBillId,
-      purchaseBillNo,
-      purchaseBillDate,
-      sourceBin = "SELLABLE",
-      returnQty,
-      rate,
-      schemeDiscountPct = 0,
-      discountPct = 0,
-      conditionDiscountPct = 0,
-      gstPct = 0,
-    } = item;
-
-    const qty = Number(returnQty);
-    if (isNaN(qty) || qty <= 0) {
-      throw new ApiError(400, `Invalid return quantity for batch ${batchNo}`);
-    }
-
-    const itemRate = Number(rate || 0);
-    const schPct = Number(schemeDiscountPct || 0);
-    const disc = Number(discountPct || 0);
-    const condDisc = Number(conditionDiscountPct || 0);
-    const lineGross = qty * itemRate;
-    const afterScheme = lineGross - lineGross * (schPct / 100);
-    const afterTradeDisc = afterScheme - afterScheme * (disc / 100);
-    const lineTaxable = Number(
-      Math.max(0, afterTradeDisc - afterTradeDisc * (condDisc / 100)).toFixed(2)
-    );
-
-    const taxRate = Number(gstPct || 0);
-    const lineTax = Number(((lineTaxable * taxRate) / 100).toFixed(2));
-    const halfTax = Number((lineTax / 2).toFixed(2));
-
-    const cgstAmt = isIgst ? 0 : halfTax;
-    const sgstAmt = isIgst ? 0 : Number((lineTax - halfTax).toFixed(2));
-    const igstAmt = isIgst ? lineTax : 0;
-    const lineTotal = Number((lineTaxable + lineTax).toFixed(2));
-
-    taxableSubtotal += lineTaxable;
-    totalGst += lineTax;
-
-    // Aggregate slab
-    if (!slabMap.has(taxRate)) {
-      slabMap.set(taxRate, {
-        gstPct: taxRate,
-        taxable: 0,
-        cgstAmt: 0,
-        sgstAmt: 0,
-        igstAmt: 0,
-        totalTax: 0,
-      });
-    }
-    const slab = slabMap.get(taxRate);
-    slab.taxable += lineTaxable;
-    slab.cgstAmt += cgstAmt;
-    slab.sgstAmt += sgstAmt;
-    slab.igstAmt += igstAmt;
-    slab.totalTax += lineTax;
-
-    processedItems.push({
-      productId,
-      productName: productName || "",
-      pack: pack || "",
-      batchId,
-      batchNo: stripBatchTags(batchNo || ""),
-      expiry: formatExpiry(expiry),
-      purchaseBillId: purchaseBillId || null,
-      purchaseBillNo: purchaseBillNo || "",
-      purchaseBillDate: purchaseBillDate || "",
-      sourceBin,
-      isIncoming: Boolean(item.isIncoming),
-      sourceBranchId: item.sourceBranchId || null,
-      sourceTransferOrderNo: item.sourceTransferOrderNo || "",
-      sourceTransferOrderId: item.sourceTransferOrderId || null,
-      subSupplierId: item.subSupplierId || null,
-      subSupplierName: item.subSupplierName || "",
-      subSupplierGst: item.subSupplierGst || "",
-      returnQty: qty,
-      rate: itemRate,
-      schemeDiscountPct: schPct,
-      discountPct: disc,
-      conditionDiscountPct: condDisc,
-      taxableAmount: lineTaxable,
-      gstPct: taxRate,
-      cgstAmt,
-      sgstAmt,
-      igstAmt,
-      totalGst: lineTax,
-      totalAmount: lineTotal,
-    });
-  }
-
-  taxableSubtotal = Number(taxableSubtotal.toFixed(2));
-  totalGst = Number(totalGst.toFixed(2));
-  const rawGrandTotal = taxableSubtotal + totalGst;
-  const grandTotal = Math.round(rawGrandTotal);
-  const roundOff = Number((grandTotal - rawGrandTotal).toFixed(2));
-
-  const gstSlabs = Array.from(slabMap.values()).map((s) => ({
-    gstPct: s.gstPct,
-    taxable: Number(s.taxable.toFixed(2)),
-    cgstAmt: Number(s.cgstAmt.toFixed(2)),
-    sgstAmt: Number(s.sgstAmt.toFixed(2)),
-    igstAmt: Number(s.igstAmt.toFixed(2)),
-    totalTax: Number(s.totalTax.toFixed(2)),
-  }));
+  const {
+    processedItems,
+    gstSlabs,
+    taxableSubtotal,
+    totalGst,
+    roundOff,
+    grandTotal,
+  } = computePurchaseReturnTotalsAndItems(items, { isIgst });
 
   // 4. Generate Numbers
   const isCreditNote = settlementType === SETTLEMENT_TYPE.CREDIT_NOTE;
@@ -1731,223 +1980,13 @@ const createPurchaseReturn = async (
   try {
     // A. Decrement Stock for each item
     for (const item of processedItems) {
-      const batchDoc = await Batch.findById(item.batchId).session(session);
-      if (!batchDoc) {
-        throw new ApiError(404, `Batch ${item.batchNo} not found`);
-      }
-
-      if (item.sourceBin === "SELLABLE") {
-        if (batchDoc.batchQty < item.returnQty) {
-          // Self-healing fallback: If shelf stock is insufficient but this is a scrap batch with scrapQty available
-          if ((batchDoc.scrapQty || 0) >= item.returnQty) {
-            await Batch.updateOne(
-              { _id: item.batchId },
-              { $inc: { scrapQty: -item.returnQty } },
-              { session }
-            );
-            await ProductFacility.updateOne(
-              {
-                workspaceId,
-                facility_id: resolvedBranchId,
-                product_id: item.productId,
-              },
-              { $inc: { scrapQty: -item.returnQty } },
-              { session }
-            );
-          } else {
-            throw new ApiError(
-              400,
-              `Insufficient shelf stock for batch ${item.batchNo}. Available: ${batchDoc.batchQty}, Requested: ${item.returnQty}`
-            );
-          }
-        } else {
-          await Batch.updateOne(
-            { _id: item.batchId },
-            { $inc: { batchQty: -item.returnQty } },
-            { session }
-          );
-
-          await ProductFacility.updateOne(
-            {
-              workspaceId,
-              facility_id: resolvedBranchId,
-              product_id: item.productId,
-            },
-            {
-              $inc: {
-                total_qty_available: -item.returnQty,
-                qoh: -item.returnQty,
-                atp: -item.returnQty,
-              },
-            },
-            { session }
-          );
-        }
-      } else if (item.sourceBin === "SCRAP_FRESH") {
-        const availableScrap = batchDoc.scrapQty || 0;
-        if (availableScrap < item.returnQty) {
-          // Self-healing fallback: If scrap stock is insufficient but shelf has available batchQty
-          if ((batchDoc.batchQty || 0) >= item.returnQty) {
-            await Batch.updateOne(
-              { _id: item.batchId },
-              { $inc: { batchQty: -item.returnQty } },
-              { session }
-            );
-            await ProductFacility.updateOne(
-              {
-                workspaceId,
-                facility_id: resolvedBranchId,
-                product_id: item.productId,
-              },
-              {
-                $inc: {
-                  total_qty_available: -item.returnQty,
-                  qoh: -item.returnQty,
-                  atp: -item.returnQty,
-                },
-              },
-              { session }
-            );
-          } else {
-            throw new ApiError(
-              400,
-              `Insufficient scrap stock for batch ${item.batchNo}. Available: ${availableScrap}, Requested: ${item.returnQty}`
-            );
-          }
-        } else {
-          await Batch.updateOne(
-            { _id: item.batchId },
-            { $inc: { scrapQty: -item.returnQty } },
-            { session }
-          );
-
-          await ProductFacility.updateOne(
-            {
-              workspaceId,
-              facility_id: resolvedBranchId,
-              product_id: item.productId,
-            },
-            { $inc: { scrapQty: -item.returnQty } },
-            { session }
-          );
-        }
-      } else if (item.sourceBin === "SCRAP_EXPIRED") {
-        const availableScrap = Math.max(batchDoc.expiredQty || 0, batchDoc.scrapQty || 0);
-        if (availableScrap < item.returnQty) {
-          if ((batchDoc.batchQty || 0) >= item.returnQty) {
-            await Batch.updateOne(
-              { _id: item.batchId },
-              { $inc: { batchQty: -item.returnQty } },
-              { session }
-            );
-            await ProductFacility.updateOne(
-              {
-                workspaceId,
-                facility_id: resolvedBranchId,
-                product_id: item.productId,
-              },
-              {
-                $inc: {
-                  total_qty_available: -item.returnQty,
-                  qoh: -item.returnQty,
-                  atp: -item.returnQty,
-                },
-              },
-              { session }
-            );
-          } else {
-            throw new ApiError(
-              400,
-              `Insufficient expired scrap stock for batch ${item.batchNo}. Available: ${availableScrap}, Requested: ${item.returnQty}`
-            );
-          }
-        } else {
-          const expDec = Math.min(batchDoc.expiredQty || 0, item.returnQty);
-          await Batch.updateOne(
-            { _id: item.batchId },
-            {
-              $inc: {
-                expiredQty: -expDec,
-                scrapQty: -item.returnQty,
-              },
-            },
-            { session }
-          );
-
-          await ProductFacility.updateOne(
-            {
-              workspaceId,
-              facility_id: resolvedBranchId,
-              product_id: item.productId,
-            },
-            {
-              $inc: {
-                expiredQty: -expDec,
-                scrapQty: -item.returnQty,
-              },
-            },
-            { session }
-          );
-        }
-      } else if (item.sourceBin === "SCRAP_BROKEN") {
-        const availableBroken = Math.max(batchDoc.brokenQty || 0, batchDoc.scrapQty || 0);
-        if (availableBroken < item.returnQty) {
-          if ((batchDoc.batchQty || 0) >= item.returnQty) {
-            await Batch.updateOne(
-              { _id: item.batchId },
-              { $inc: { batchQty: -item.returnQty } },
-              { session }
-            );
-            await ProductFacility.updateOne(
-              {
-                workspaceId,
-                facility_id: resolvedBranchId,
-                product_id: item.productId,
-              },
-              {
-                $inc: {
-                  total_qty_available: -item.returnQty,
-                  qoh: -item.returnQty,
-                  atp: -item.returnQty,
-                },
-              },
-              { session }
-            );
-          } else {
-            throw new ApiError(
-              400,
-              `Insufficient broken scrap stock for batch ${item.batchNo}. Available: ${availableBroken}, Requested: ${item.returnQty}`
-            );
-          }
-        } else {
-          const brkDec = Math.min(batchDoc.brokenQty || 0, item.returnQty);
-          await Batch.updateOne(
-            { _id: item.batchId },
-            {
-              $inc: {
-                brokenQty: -brkDec,
-                scrapQty: -item.returnQty,
-              },
-            },
-            { session }
-          );
-
-          await ProductFacility.updateOne(
-            {
-              workspaceId,
-              facility_id: resolvedBranchId,
-              product_id: item.productId,
-            },
-            {
-              $inc: {
-                brokenQty: -brkDec,
-                scrapQty: -item.returnQty,
-              },
-            },
-            { session }
-          );
-        }
-      }
+      await applyBatchAndFacilityStockDelta({
+        workspaceId,
+        branchId: resolvedBranchId,
+        item,
+        qtyDelta: item.returnQty,
+        session,
+      });
     }
 
     // B. Save PurchaseReturn Document
@@ -2043,25 +2082,15 @@ const createPurchaseReturn = async (
 
   // 8. Post GSTR-2 Debit Note Entry in GstLedger
   try {
-    const halfGst = totalGst / 2;
-    const refDocNo = creditNoteNo || debitNoteNo || returnNo;
-    const isCN = Boolean(creditNoteNo || isCreditNote);
-    await gstLedgerRepository.createGstLedgerEntry({
+    await syncPurchaseReturnGstLedgerEntry({
       workspaceId,
       companyId,
       branchId: resolvedBranchId,
-      partyId: supplierId,
-      voucherId: createdReturn._id,
-      voucherNumber: refDocNo,
-      voucherDate: createdReturn.returnDate,
-      gstType: "GSTR-2",
-      groupDescription: isCN ? "CDNR - Credit Note" : "CDNR - Debit Note",
-      taxableAmount: -taxableSubtotal,
-      cgst: isIgst ? 0 : -halfGst,
-      sgst: isIgst ? 0 : -halfGst,
-      igst: isIgst ? -totalGst : 0,
-      totalAmount: -grandTotal,
-      narration: `Purchase Return ${isCN ? "Credit Note #" : "Debit Note #"}${refDocNo} to ${supplier?.businessName || supplier?.name || "Supplier"}`,
+      supplierId,
+      supplier,
+      returnDoc: createdReturn,
+      isIgst,
+      replaceExisting: false,
     });
   } catch (gstErr) {
     console.error("Failed to log GSTR-2 entry for purchase return:", gstErr);
@@ -2242,6 +2271,40 @@ const getPurchaseReturnById = async (returnId, companyId, workspaceId) => {
   }
 
   try {
+    const batchIds = [
+      ...new Set(
+        (returnDoc.items || [])
+          .map((i) => i.batchId?._id || i.batchId)
+          .filter((id) => id && mongoose.Types.ObjectId.isValid(id))
+          .map((id) => String(id))
+      ),
+    ];
+    if (batchIds.length > 0 && typeof Batch?.find === "function") {
+      const batchDocs = await Batch.find({ _id: { $in: batchIds } })
+        .select("_id batchQty scrapQty expiredQty brokenQty")
+        .lean();
+      const batchMap = new Map((batchDocs || []).map((b) => [String(b._id), b]));
+      for (const item of returnDoc.items || []) {
+        const b = batchMap.get(String(item.batchId?._id || item.batchId));
+        if (!b) continue;
+        const bin = item.sourceBin || "SELLABLE";
+        const shelf = Math.max(0, Number(b.batchQty || 0));
+        if (bin === "SCRAP_BROKEN") {
+          item.currentAvailableStock = Math.max(Number(b.brokenQty || 0), Number(b.scrapQty || 0)) || shelf;
+        } else if (bin === "SCRAP_EXPIRED") {
+          item.currentAvailableStock = Math.max(Number(b.expiredQty || 0), Number(b.scrapQty || 0)) || shelf;
+        } else if (bin === "SCRAP_FRESH") {
+          item.currentAvailableStock = Number(b.scrapQty || 0) || shelf;
+        } else {
+          item.currentAvailableStock = shelf || Number(b.scrapQty || 0);
+        }
+      }
+    }
+  } catch {
+    // Non-blocking stock enrichment
+  }
+
+  try {
     const originCompanyId =
       returnDoc.companyId?._id || returnDoc.companyId || companyId;
     returnDoc.originSaleContext = await resolveOriginSaleContext({
@@ -2255,6 +2318,240 @@ const getPurchaseReturnById = async (returnId, companyId, workspaceId) => {
   }
 
   return returnDoc;
+};
+
+/**
+ * Update an existing Purchase Return (blocked after approval, cancellation, ingestion/quarantine, or settlement)
+ */
+const updatePurchaseReturn = async (
+  returnId,
+  companyId,
+  workspaceId,
+  userId,
+  payload = {}
+) => {
+  const isObjectId = mongoose.Types.ObjectId.isValid(returnId);
+  const existing = await PurchaseReturn.findOne({
+    isDeleted: false,
+    ...(isObjectId
+      ? { _id: new mongoose.Types.ObjectId(returnId) }
+      : { $or: [{ returnNo: returnId }, { debitNoteNo: returnId }, { creditNoteNo: returnId }] }),
+  });
+
+  if (!existing) {
+    throw new ApiError(404, "Purchase return record not found");
+  }
+
+  if (
+    String(existing.workspaceId) !== String(workspaceId) ||
+    String(existing.companyId) !== String(companyId)
+  ) {
+    throw new ApiError(403, "Only the issuing company can edit this purchase return");
+  }
+
+  if (existing.isApproved || existing.approvedAt) {
+    throw new ApiError(
+      400,
+      "Cannot edit this purchase return because it has already been approved"
+    );
+  }
+
+  if (existing.status === PURCHASE_RETURN_STATUS.CANCELLED) {
+    throw new ApiError(400, "Cannot edit a cancelled purchase return");
+  }
+
+  if (existing.ingestionDetails?.ingestedToStore || existing.scrapDetails?.quarantined) {
+    throw new ApiError(
+      400,
+      "Cannot edit a purchase return after stock has been ingested or quarantined"
+    );
+  }
+
+  if (
+    existing.adjustedPurchaseBillId ||
+    existing.settlementStatus === SETTLEMENT_STATUS.ADJUSTED_IN_BILL
+  ) {
+    throw new ApiError(
+      400,
+      "Cannot edit a purchase return already adjusted against a purchase bill"
+    );
+  }
+
+  const cnLookupConditions = [{ sourceReturnId: existing._id }];
+  if (existing.creditNoteNo) {
+    cnLookupConditions.push({ creditNoteNo: existing.creditNoteNo });
+  }
+  const linkedCreditNote = await CreditNote.findOne({
+    workspaceId: existing.workspaceId,
+    $or: cnLookupConditions,
+  })
+    .select("isApproved status redeemedAmount")
+    .lean();
+
+  if (
+    linkedCreditNote &&
+    (linkedCreditNote.isApproved ||
+      linkedCreditNote.status === CREDIT_NOTE_STATUS.APPROVED ||
+      Number(linkedCreditNote.redeemedAmount || 0) > 0)
+  ) {
+    throw new ApiError(
+      400,
+      "Cannot edit this purchase return because its Credit Note has already been approved or redeemed"
+    );
+  }
+
+  const { items, returnDate, returnMotive, reason, remarks } = payload;
+  if (!items || !Array.isArray(items) || items.length === 0) {
+    throw new ApiError(400, "Purchase return must contain at least one item");
+  }
+
+  const [supplier, company] = await Promise.all([
+    existing.supplierId
+      ? Supplier.findOne({ _id: existing.supplierId, workspaceId: existing.workspaceId }).lean()
+      : Promise.resolve(null),
+    Company.findOne({ _id: existing.companyId, workspaceId: existing.workspaceId }).lean(),
+  ]);
+
+  const companyGstin = (company?.gstin || "").trim().toUpperCase();
+  const supplierGstin = (supplier?.gstNumber || "").trim().toUpperCase();
+  const isIgst =
+    !existing.isInterBranch &&
+    Boolean(companyGstin && supplierGstin && companyGstin.substring(0, 2) !== supplierGstin.substring(0, 2));
+
+  const {
+    processedItems,
+    gstSlabs,
+    taxableSubtotal,
+    totalGst,
+    roundOff,
+    grandTotal,
+  } = computePurchaseReturnTotalsAndItems(items, { isIgst });
+
+  const resolvedReturnMotive = returnMotive || derivePurchaseReturnMotive(processedItems, existing.returnMotive);
+  const nextReturnDate = returnDate ? new Date(returnDate) : existing.returnDate;
+
+  let period = await financialPeriodRepository.findPeriodByDate(
+    existing.companyId,
+    existing.workspaceId,
+    nextReturnDate
+  );
+  if (!period) {
+    const periods = await financialPeriodRepository.getPeriods(
+      existing.workspaceId,
+      existing.companyId,
+      { isCurrent: true, all: true }
+    );
+    period = periods.periods && periods.periods[0];
+  }
+
+  const buildBinMap = (list) => {
+    const map = new Map();
+    for (const it of list || []) {
+      const pid = String(it.productId?._id || it.productId || "");
+      const bid = String(it.batchId?._id || it.batchId || "");
+      const bin = String(it.sourceBin || "SELLABLE");
+      const key = `${pid}::${bid}::${bin}`;
+      const prev = map.get(key);
+      if (prev) {
+        prev.qty += Number(it.returnQty || 0);
+      } else {
+        map.set(key, {
+          productId: it.productId?._id || it.productId,
+          batchId: it.batchId?._id || it.batchId,
+          batchNo: it.batchNo || "",
+          sourceBin: bin,
+          qty: Number(it.returnQty || 0),
+        });
+      }
+    }
+    return map;
+  };
+
+  const oldMap = buildBinMap(existing.items);
+  const newMap = buildBinMap(processedItems);
+  const allKeys = new Set([...oldMap.keys(), ...newMap.keys()]);
+
+  const session = await mongoose.startSession();
+  session.startTransaction();
+  let updatedReturn = null;
+
+  try {
+    for (const key of allKeys) {
+      const oldEntry = oldMap.get(key);
+      const newEntry = newMap.get(key);
+      const delta = (newEntry?.qty || 0) - (oldEntry?.qty || 0);
+      if (delta !== 0) {
+        await applyBatchAndFacilityStockDelta({
+          workspaceId: existing.workspaceId,
+          branchId: existing.branchId,
+          item: newEntry || oldEntry,
+          qtyDelta: delta,
+          session,
+        });
+      }
+    }
+
+    updatedReturn = await purchaseReturnRepository.updatePurchaseReturn(
+      existing._id,
+      existing.companyId,
+      existing.workspaceId,
+      {
+        returnDate: nextReturnDate,
+        returnMotive: resolvedReturnMotive,
+        items: processedItems,
+        gstSlabs,
+        taxableSubtotal,
+        totalGst,
+        roundOff,
+        grandTotal,
+        reason: reason !== undefined ? reason : existing.reason,
+        remarks: remarks !== undefined ? remarks : existing.remarks,
+        financialPeriodId: period ? period._id : existing.financialPeriodId,
+      },
+      session
+    );
+
+    await session.commitTransaction();
+  } catch (txErr) {
+    await session.abortTransaction();
+    throw txErr;
+  } finally {
+    session.endSession();
+  }
+
+  // Sync unapproved Credit Note if present
+  if (updatedReturn?.creditNoteNo) {
+    try {
+      const updatedPlain = updatedReturn.toObject ? updatedReturn.toObject() : updatedReturn;
+      await syncCreditNoteDocument(
+        {
+          ...updatedPlain,
+          supplierId: supplier || updatedPlain.supplierId,
+        },
+        updatedReturn.creditNoteNo
+      );
+    } catch (cnErr) {
+      console.warn("Failed to sync CreditNote collection on return update:", cnErr?.message);
+    }
+  }
+
+  // Sync GSTR-2 ledger entry
+  try {
+    await syncPurchaseReturnGstLedgerEntry({
+      workspaceId: existing.workspaceId,
+      companyId: existing.companyId,
+      branchId: existing.branchId,
+      supplierId: existing.supplierId,
+      supplier,
+      returnDoc: updatedReturn,
+      isIgst,
+      replaceExisting: true,
+    });
+  } catch (gstErr) {
+    console.error("Failed to update GSTR-2 entry on purchase return update:", gstErr);
+  }
+
+  return getPurchaseReturnById(updatedReturn._id, companyId, workspaceId);
 };
 
 /**
@@ -2287,101 +2584,13 @@ const cancelPurchaseReturn = async (
   try {
     // Restock items back to original bin
     for (const item of returnDoc.items || []) {
-      if (item.sourceBin === "SELLABLE") {
-        await Batch.updateOne(
-          { _id: item.batchId },
-          { $inc: { batchQty: item.returnQty } },
-          { session }
-        );
-        await ProductFacility.updateOne(
-          {
-            workspaceId,
-            facility_id: returnDoc.branchId,
-            product_id: item.productId,
-          },
-          {
-            $inc: {
-              total_qty_available: item.returnQty,
-              qoh: item.returnQty,
-              atp: item.returnQty,
-            },
-          },
-          { session }
-        );
-      } else if (item.sourceBin === "SCRAP_EXPIRED") {
-        await Batch.updateOne(
-          { _id: item.batchId },
-          {
-            $inc: {
-              expiredQty: item.returnQty,
-              scrapQty: item.returnQty,
-            },
-          },
-          { session }
-        );
-        await ProductFacility.updateOne(
-          {
-            workspaceId,
-            facility_id: returnDoc.branchId,
-            product_id: item.productId,
-          },
-          {
-            $inc: {
-              expiredQty: item.returnQty,
-              scrapQty: item.returnQty,
-            },
-          },
-          { session }
-        );
-      } else if (item.sourceBin === "SCRAP_FRESH") {
-        await Batch.updateOne(
-          { _id: item.batchId },
-          {
-            $inc: {
-              scrapQty: item.returnQty,
-            },
-          },
-          { session }
-        );
-        await ProductFacility.updateOne(
-          {
-            workspaceId,
-            facility_id: returnDoc.branchId,
-            product_id: item.productId,
-          },
-          {
-            $inc: {
-              scrapQty: item.returnQty,
-            },
-          },
-          { session }
-        );
-      } else if (item.sourceBin === "SCRAP_BROKEN") {
-        await Batch.updateOne(
-          { _id: item.batchId },
-          {
-            $inc: {
-              brokenQty: item.returnQty,
-              scrapQty: item.returnQty,
-            },
-          },
-          { session }
-        );
-        await ProductFacility.updateOne(
-          {
-            workspaceId,
-            facility_id: returnDoc.branchId,
-            product_id: item.productId,
-          },
-          {
-            $inc: {
-              brokenQty: item.returnQty,
-              scrapQty: item.returnQty,
-            },
-          },
-          { session }
-        );
-      }
+      await applyBatchAndFacilityStockDelta({
+        workspaceId,
+        branchId: returnDoc.branchId,
+        item,
+        qtyDelta: -Number(item.returnQty || 0),
+        session,
+      });
     }
 
     // Mark return cancelled
@@ -4221,6 +4430,7 @@ const purchaseReturnService = {
   createPurchaseReturn,
   getPurchaseReturns,
   getPurchaseReturnById,
+  updatePurchaseReturn,
   cancelPurchaseReturn,
   dispatchReturnBox,
   syncPurchaseReturnLedger,

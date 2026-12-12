@@ -52,6 +52,20 @@ export const getPurchaseReturnById = asyncHandler(async (req, res) => {
     .json(new ApiResponse(200, "Purchase return details fetched successfully", result));
 });
 
+export const updatePurchaseReturn = asyncHandler(async (req, res) => {
+  const result = await purchaseReturnService.updatePurchaseReturn(
+    req.params.returnId,
+    req.companyId,
+    req.workspaceId,
+    req.user._id,
+    req.body
+  );
+
+  return res
+    .status(200)
+    .json(new ApiResponse(200, "Purchase return updated successfully", result));
+});
+
 export const getEligibleBatches = asyncHandler(async (req, res) => {
   const branchId = req.query.branchId || req.headers["x-branch-id"] || req.branchId;
   const result = await purchaseReturnService.getEligibleBatchesForReturn(
@@ -139,6 +153,7 @@ const purchaseReturnController = {
   createPurchaseReturn,
   getPurchaseReturns,
   getPurchaseReturnById,
+  updatePurchaseReturn,
   getEligibleBatches,
   cancelPurchaseReturn,
   dispatchReturnBox,

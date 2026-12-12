@@ -8,6 +8,7 @@ import {
   createPurchaseReturn,
   getPurchaseReturns,
   getPurchaseReturnById,
+  updatePurchaseReturn,
   getEligibleBatches,
   cancelPurchaseReturn,
   dispatchReturnBox,
@@ -17,6 +18,7 @@ import {
 
 import {
   createPurchaseReturnSchema,
+  updatePurchaseReturnSchema,
   getPurchaseReturnsQuerySchema,
   getEligibleBatchesQuerySchema,
   purchaseReturnIdParamSchema,
@@ -57,6 +59,21 @@ router.get(
   "/:returnId",
   validate(purchaseReturnIdParamSchema, "params"),
   getPurchaseReturnById
+);
+
+// Edit / update purchase return (blocked after approval)
+router.put(
+  "/:returnId",
+  validate(purchaseReturnIdParamSchema, "params"),
+  validate(updatePurchaseReturnSchema),
+  updatePurchaseReturn
+);
+
+router.patch(
+  "/:returnId",
+  validate(purchaseReturnIdParamSchema, "params"),
+  validate(updatePurchaseReturnSchema),
+  updatePurchaseReturn
 );
 
 // Cancel purchase return and reverse stock

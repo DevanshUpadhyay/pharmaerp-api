@@ -79,6 +79,23 @@ export const createPurchaseReturnSchema = Joi.object({
   remarks: Joi.string().trim().allow("").max(500).optional(),
 });
 
+export const updatePurchaseReturnSchema = Joi.object({
+  branchId: objectId.allow(null, "").optional(),
+  supplierId: objectId.allow(null, "").optional(),
+  settlementType: Joi.string()
+    .valid(...Object.values(SETTLEMENT_TYPE))
+    .optional(),
+  isInterBranch: Joi.boolean().optional(),
+  isInterCompany: Joi.boolean().optional(),
+  returnDate: Joi.date().iso().allow(null, "").optional(),
+  returnMotive: Joi.string()
+    .valid(...Object.values(RETURN_MOTIVE))
+    .optional(),
+  items: Joi.array().items(returnItemSchema).min(1).required(),
+  reason: Joi.string().trim().allow("").max(500).optional(),
+  remarks: Joi.string().trim().allow("").max(500).optional(),
+});
+
 export const getPurchaseReturnsQuerySchema = Joi.object({
   direction: Joi.string().valid("outgoing", "incoming").default("outgoing").optional(),
   supplierId: objectId.optional(),
