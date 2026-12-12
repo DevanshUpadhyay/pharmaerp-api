@@ -24,6 +24,7 @@ import branchCashRepository from "../../../finance/treasury/cash-management/bran
 import cashTransactionRepository from "../../../finance/treasury/cash-management/cash-transactions/repositories/cashTransaction.repository.js";
 import BankAccount from "../../../finance/treasury/bank-management/bank-accounts/models/bankAccount.model.js";
 import bankTransactionService from "../../../finance/treasury/bank-management/bank-transactions/services/bankTransaction.service.js";
+import interCompanyService from "../../../inter-company/services/interCompany.service.js";
 
 const roundCurrency = (val) => Math.round((Number(val) || 0) * 100) / 100;
 
@@ -1437,6 +1438,12 @@ const syncInterCompanyCustomerLedgerOnPayment = async ({
     if (!counterparty) return null;
 
     const { sellerCompanyId, sellerWorkspaceId, customer, originInvoices } = counterparty;
+    const isConnected = await interCompanyService.areCompaniesConnected(
+      buyerCompanyId,
+      sellerCompanyId
+    );
+    if (!isConnected) return null;
+
     const targetWorkspaceId = sellerWorkspaceId || workspaceId;
 
     let customerAccountId = null;

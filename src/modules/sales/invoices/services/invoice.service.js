@@ -33,6 +33,7 @@ import { BusinessDay } from "../../../operations/business-days/businessDay.model
 import CustomerAdvanceTransaction from "../../../parties/customers/models/customerAdvanceTransaction.model.js";
 import CustomerCreditTransaction from "../../../parties/customers/models/customerCreditTransaction.model.js";
 import customerAdvanceService from "../../../parties/customers/services/customerAdvance.service.js";
+import interCompanyService from "../../../inter-company/services/interCompany.service.js";
 import { CUSTOMER_TRANSACTION_TYPE, CREDIT_STATUS } from "../../../parties/customers/constants/customer.constant.js";
 import Customer from "../../../parties/customers/models/customer.model.js";
 import creditNoteService from "../../credit-notes/services/creditNote.service.js";
@@ -1270,14 +1271,21 @@ export const resolveInterCompanyBuyerCompany = async ({ currentCompanyId, custom
 
   if (!companies || companies.length === 0) return null;
 
-  return (
+  const matched =
     companies.find((comp) => {
       const compPhone = normalizePhone10(
         comp.phones?.mobile || comp.phone?.mobile || comp.phone,
       );
       return compPhone.length >= 7 && custPhones.includes(compPhone);
-    }) || null
+    }) || null;
+
+  if (!matched) return null;
+
+  const isConnected = await interCompanyService.areCompaniesConnected(
+    currentCompanyId,
+    matched._id,
   );
+  return isConnected ? matched : null;
 };
 
 const recordCustomerSale = async (customerId, saleData, companyId, workspaceId, user = null, existingSession = null) => {

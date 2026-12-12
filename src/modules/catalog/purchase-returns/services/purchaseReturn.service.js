@@ -26,6 +26,7 @@ import CreditNote from "../../../sales/credit-notes/models/creditNote.model.js";
 import { CREDIT_NOTE_SOURCE, CREDIT_NOTE_STATUS } from "../../../sales/credit-notes/constants/creditNote.constant.js";
 import { VOUCHER_TYPE } from "../../../finance/journal-vouchers/constants/voucherType.constant.js";
 import { VOUCHER_STATUS } from "../../../finance/journal-vouchers/constants/voucherStatus.constant.js";
+import interCompanyService from "../../../inter-company/services/interCompany.service.js";
 import {
   PURCHASE_RETURN_STATUS,
   RETURN_MOTIVE,
@@ -268,11 +269,21 @@ const resolveOriginSaleContext = async ({
     supplier: supplierDoc,
   });
 
-  const matchedCompany = matchWorkspaceCompanyStrictly({
+  let matchedCompany = matchWorkspaceCompanyStrictly({
     workspaceCompanies: candidateCompanies,
     originCompanyIds: candidateOriginCompIds,
     supplier: supplierDoc,
   });
+
+  if (matchedCompany?._id) {
+    const isConnected = await interCompanyService.areCompaniesConnected(
+      originCompanyId,
+      matchedCompany._id
+    );
+    if (!isConnected) {
+      matchedCompany = null;
+    }
+  }
 
   let resolvedSaleInvoices = saleInvoices;
   if (
