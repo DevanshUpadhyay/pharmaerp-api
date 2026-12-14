@@ -37,6 +37,65 @@ const normalizePaymentMode = (mode) => {
   return "CREDIT";
 };
 
+const normalizeCashDenominations = (denoms) => {
+  if (!Array.isArray(denoms)) return [];
+  const merged = new Map();
+  for (const item of denoms) {
+    const denomination = Number(item?.denomination ?? item?.val ?? item?.note);
+    const quantity = Math.floor(Number(item?.quantity ?? item?.count ?? item?.qty ?? 0));
+    if (!Number.isFinite(denomination) || denomination <= 0 || quantity <= 0) continue;
+    merged.set(denomination, (merged.get(denomination) || 0) + quantity);
+  }
+  return Array.from(merged.entries())
+    .sort((a, b) => b[0] - a[0])
+    .map(([denomination, quantity]) => ({
+      denomination,
+      quantity,
+      subtotal: roundCurrency(denomination * quantity),
+    }));
+};
+
+const sumCashDenominations = (denoms) =>
+  roundCurrency(
+    normalizeCashDenominations(denoms).reduce(
+      (sum, item) => sum + item.denomination * item.quantity,
+      0
+    )
+  );
+
+const extractInvoiceCashDenominations = (invoice) => {
+  const cashPayments = Array.isArray(invoice?.payments)
+    ? invoice.payments.filter(
+        (p) => String(p?.paymentType || "").trim().toUpperCase() === "CASH"
+      )
+    : [];
+
+  let cashDenoms = [];
+  for (const p of cashPayments) {
+    if (Array.isArray(p?.denominations) && p.denominations.length > 0) {
+      cashDenoms = cashDenoms.concat(p.denominations);
+    }
+  }
+  if (cashDenoms.length === 0 && Array.isArray(invoice?.denominations)) {
+    cashDenoms = invoice.denominations;
+  }
+
+  let changeDenoms = [];
+  for (const p of cashPayments) {
+    if (Array.isArray(p?.returnedDenominations) && p.returnedDenominations.length > 0) {
+      changeDenoms = changeDenoms.concat(p.returnedDenominations);
+    }
+  }
+  if (changeDenoms.length === 0 && Array.isArray(invoice?.returnedDenominations)) {
+    changeDenoms = invoice.returnedDenominations;
+  }
+
+  return {
+    cashDenominations: normalizeCashDenominations(cashDenoms),
+    changeDenominations: normalizeCashDenominations(changeDenoms),
+  };
+};
+
 const extractInvoicePaymentBreakdown = (invoice) => {
   const grandTotal = Math.max(0, roundCurrency(invoice?.grandTotal || 0));
   const rawMethod = String(invoice?.paymentMethod || "").trim();
@@ -113,6 +172,9 @@ const extractInvoicePaymentBreakdown = (invoice) => {
     paymentStatus = "PARTIAL";
   }
 
+  const { cashDenominations, changeDenominations } =
+    extractInvoiceCashDenominations(invoice);
+
   return {
     paymentMethod: rawMethod || paymentMode,
     paymentMode,
@@ -120,6 +182,8 @@ const extractInvoicePaymentBreakdown = (invoice) => {
     paidAmount,
     amountDue,
     paymentSplits: splits,
+    cashDenominations,
+    changeDenominations,
   };
 };
 
@@ -312,6 +376,8 @@ const createPurchaseBill = async (workspaceId, companyId, userId, payload) => {
     paymentMode,
     paymentStatus,
     paymentSplits,
+    cashDenominations,
+    changeDenominations,
     gstSlabs,
     supplierInvoiceNo,
   } = payload;
@@ -428,6 +494,8 @@ const createPurchaseBill = async (workspaceId, companyId, userId, payload) => {
       paymentStatus,
       paymentSplits,
     }),
+    cashDenominations: normalizeCashDenominations(cashDenominations),
+    changeDenominations: normalizeCashDenominations(changeDenominations),
     status: payload.status || "CONFIRMED",
     createdBy: userId,
     isInterCompany: Boolean(payload.isInterCompany || payload.originSaleInvoiceId),
@@ -493,6 +561,8 @@ const updatePurchaseBill = async (billId, workspaceId, companyId, userId, payloa
     paymentMode,
     paymentStatus,
     paymentSplits,
+    cashDenominations,
+    changeDenominations,
     gstSlabs,
     supplierInvoiceNo,
   } = payload;
@@ -543,6 +613,12 @@ const updatePurchaseBill = async (billId, workspaceId, companyId, userId, payloa
         paymentStatus,
         paymentSplits,
       }),
+      ...(cashDenominations !== undefined
+        ? { cashDenominations: normalizeCashDenominations(cashDenominations) }
+        : {}),
+      ...(changeDenominations !== undefined
+        ? { changeDenominations: normalizeCashDenominations(changeDenominations) }
+        : {}),
       gstSlabs: gstSlabs || [],
     }
   );
@@ -855,13 +931,41 @@ const ingestPurchaseBill = async (billId, workspaceId, companyId, branchId, user
               (await BranchCash.findOne({ workspaceId, companyId, isActive: true }));
 
             if (branchCash && branchCash.ledgerAccountId) {
-              const decomposedDenoms = branchCashRepository.decomposeCashAmount(leg.amount);
+              let paidDenomsToCut = normalizeCashDenominations(bill.cashDenominations);
+              let changeDenomsToAdd = normalizeCashDenominations(bill.changeDenominations);
+
+              if (paidDenomsToCut.length === 0 && bill.originSaleInvoiceId) {
+                try {
+                  const originInvoice = await SalesInvoice.findById(bill.originSaleInvoiceId)
+                    .select("payments denominations returnedDenominations")
+                    .lean();
+                  if (originInvoice) {
+                    const extracted = extractInvoiceCashDenominations(originInvoice);
+                    paidDenomsToCut = extracted.cashDenominations;
+                    changeDenomsToAdd = extracted.changeDenominations;
+                  }
+                } catch (denomLookupErr) {
+                  console.warn("[Purchase Ingest] Sale invoice denomination lookup skipped:", denomLookupErr?.message);
+                }
+              }
+
+              const paidDenomTotal = sumCashDenominations(paidDenomsToCut);
+              const changeDenomTotal = sumCashDenominations(changeDenomsToAdd);
+              const netDenomTotal = roundCurrency(paidDenomTotal - changeDenomTotal);
+              const hasExactSaleDenoms =
+                paidDenomsToCut.length > 0 && Math.abs(netDenomTotal - leg.amount) < 0.01;
+
+              if (!hasExactSaleDenoms) {
+                paidDenomsToCut = branchCashRepository.decomposeCashAmount(leg.amount);
+                changeDenomsToAdd = [];
+              }
+
               await branchCashRepository.deductRunningCash(
                 branchCash.branchId,
                 companyId,
                 leg.amount,
-                decomposedDenoms,
-                [],
+                paidDenomsToCut,
+                changeDenomsToAdd,
                 userId
               );
 
@@ -888,6 +992,7 @@ const ingestPurchaseBill = async (billId, workspaceId, companyId, branchId, user
               });
 
               try {
+                const cashOutAmount = hasExactSaleDenoms ? paidDenomTotal : leg.amount;
                 const txNumber = await cashTransactionRepository.getNextTransactionNumber(companyId, workspaceId);
                 await cashTransactionRepository.createCashTransaction({
                   workspaceId,
@@ -898,17 +1003,41 @@ const ingestPurchaseBill = async (billId, workspaceId, companyId, branchId, user
                   cashPartition: "running",
                   transactionType: "CASH_OUT",
                   direction: "DEBIT",
-                  amount: leg.amount,
+                  amount: cashOutAmount,
                   referenceNumber: bill.purchaseBillNo,
                   narration: `Cash paid for Purchase Bill ${bill.purchaseBillNo}`,
                   counterpartyAccountId: supplier.ledgerAccountId,
                   journalVoucherId: cashJv?._id || null,
-                  denominations: decomposedDenoms,
+                  denominations: paidDenomsToCut,
                   status: "POSTED",
                   postedAt: new Date(),
                   postedBy: userId,
                   createdBy: userId,
                 });
+
+                if (hasExactSaleDenoms && changeDenomTotal > 0 && changeDenomsToAdd.length > 0) {
+                  const changeTxNumber = await cashTransactionRepository.getNextTransactionNumber(companyId, workspaceId);
+                  await cashTransactionRepository.createCashTransaction({
+                    workspaceId,
+                    companyId,
+                    transactionNumber: changeTxNumber,
+                    transactionDate: paymentVoucherDate,
+                    branchId: branchCash.branchId,
+                    cashPartition: "running",
+                    transactionType: "CASH_IN",
+                    direction: "CREDIT",
+                    amount: changeDenomTotal,
+                    referenceNumber: bill.purchaseBillNo,
+                    narration: `Change received for Purchase Bill ${bill.purchaseBillNo}`,
+                    counterpartyAccountId: supplier.ledgerAccountId,
+                    journalVoucherId: cashJv?._id || null,
+                    denominations: changeDenomsToAdd,
+                    status: "POSTED",
+                    postedAt: new Date(),
+                    postedBy: userId,
+                    createdBy: userId,
+                  });
+                }
               } catch (ctRecordErr) {
                 console.warn("[Purchase Ingest] CashTransaction record skipped:", ctRecordErr?.message);
               }
@@ -2610,6 +2739,8 @@ const acceptIncomingConsignment = async (
     paymentMode: paymentBreakdown.paymentMode,
     paymentStatus: paymentBreakdown.paymentStatus,
     paymentSplits: paymentBreakdown.paymentSplits,
+    cashDenominations: paymentBreakdown.cashDenominations,
+    changeDenominations: paymentBreakdown.changeDenominations,
     status: "DRAFT",
     isInterCompany: true,
     originSaleInvoiceId: invoice._id,
@@ -2723,6 +2854,8 @@ const purchaseBillService = {
   acceptIncomingConsignment,
   rejectIncomingConsignment,
   extractInvoicePaymentBreakdown,
+  extractInvoiceCashDenominations,
+  normalizeCashDenominations,
   normalizePurchasePaymentFields,
 };
 

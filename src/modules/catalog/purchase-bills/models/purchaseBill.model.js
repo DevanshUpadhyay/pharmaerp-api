@@ -111,6 +111,14 @@ const purchaseBillSchema = new mongoose.Schema(
       bank: { type: Number, default: 0 },
       creditNote: { type: Number, default: 0 },
     },
+    cashDenominations: {
+      type: Array,
+      default: [],
+    },
+    changeDenominations: {
+      type: Array,
+      default: [],
+    },
 
     gstSlabs: [gstSlabSchema],
 

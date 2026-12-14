@@ -77,6 +77,24 @@ export const createPurchaseBillSchema = Joi.object({
   })
     .allow(null)
     .optional(),
+  cashDenominations: Joi.array()
+    .items(
+      Joi.object({
+        denomination: Joi.number().min(1).required(),
+        quantity: Joi.number().min(0).required(),
+        subtotal: Joi.number().min(0).optional(),
+      })
+    )
+    .default([]),
+  changeDenominations: Joi.array()
+    .items(
+      Joi.object({
+        denomination: Joi.number().min(1).required(),
+        quantity: Joi.number().min(0).required(),
+        subtotal: Joi.number().min(0).optional(),
+      })
+    )
+    .default([]),
 
   gstSlabs: Joi.array().items(gstSlabSchema).default([]),
 
