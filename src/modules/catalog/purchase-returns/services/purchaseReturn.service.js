@@ -1103,7 +1103,8 @@ const getEligibleBatchesForReturn = async (
   const batches = await Batch.find(batchQuery)
     .populate({
       path: "product",
-      select: "name itemCode pack hsn hsnTaxpercent mrp pts ptr",
+      select: "name itemCode pack hsn hsnTaxpercent mrp pts ptr rack marketer manufacturer otcDetails.marketingCompany",
+      populate: { path: "manufacturer", select: "name" },
     })
     .limit(Number(limit))
     .lean();
@@ -1290,6 +1291,12 @@ const getEligibleBatchesForReturn = async (
         productName: product.name || "Unknown Product",
         itemCode: product.itemCode || "",
         pack: product.pack || "",
+        rack: product.rack || "",
+        companyName:
+          product.manufacturer?.name ||
+          product.marketer ||
+          product.otcDetails?.marketingCompany ||
+          "",
         batchNo: batch.originalBatchNo || stripBatchTags(batch.batchNo),
         rawBatchNo: batch.batchNo,
         originalBatchNo: batch.originalBatchNo || stripBatchTags(batch.batchNo),

@@ -1,6 +1,8 @@
 import mongoose from "mongoose";
 import PurchaseReturn from "../models/purchaseReturn.model.js";
 import CreditNote from "../../../sales/credit-notes/models/creditNote.model.js";
+import "../../products/models/workspaceProduct.model.js";
+import "../../../platform/global-catalog/manufacturer-master/models/manufacturerMaster.model.js";
 import "../../../parties/suppliers/models/supplier.model.js";
 import "../../../organization/branches/models/branch.model.js";
 
@@ -69,6 +71,11 @@ const findPurchaseReturnById = async (
     .populate("shippingDetails.dispatchedBy", "name email")
     .populate("shippingDetails.receivedBy", "name email")
     .populate("createdBy", "name email")
+    .populate({
+      path: "items.productId",
+      select: "name rack marketer manufacturer otcDetails.marketingCompany",
+      populate: { path: "manufacturer", select: "name" },
+    })
     .lean();
 
   if (session) {
@@ -102,6 +109,11 @@ const findPurchaseReturns = async (query = {}, options = {}) => {
       .populate("shippingDetails.destinationSupplierId", "businessName name contactPerson mobile phone gstNumber address")
       .populate("shippingDetails.receivedBy", "name")
       .populate("createdBy", "name")
+      .populate({
+        path: "items.productId",
+        select: "name rack marketer manufacturer otcDetails.marketingCompany",
+        populate: { path: "manufacturer", select: "name" },
+      })
       .sort(sort)
       .skip(skip)
       .limit(limit)
