@@ -8,6 +8,10 @@ import WorkspaceProduct from "../models/workspaceProduct.model.js";
 import ProductFacility from "../models/productFacility.model.js";
 import StockAdjustment from "../models/stockAdjustment.model.js";
 import purchaseReturnService from "../../purchase-returns/services/purchaseReturn.service.js";
+import {
+  stripScrapBatchTags,
+  upsertIsolatedScrapBatch,
+} from "../helpers/scrapBatch.helper.js";
 import mongoose from "mongoose";
 
 /**
@@ -387,7 +391,7 @@ export const getProductFacilityBatchesByQueryV2 = asyncHandler(async (req, res) 
         });
 
         for (const item of scrapItems) {
-          const cleanBatchNo = String(item.batchNo || "").replace(/\s*\[.*?\]\s*/g, "").trim();
+          const cleanBatchNo = stripScrapBatchTags(item.batchNo || "");
           const isBroken =
             item.sourceBin === "SCRAP_BROKEN" ||
             ret.returnMotive === "BROKEN" ||
@@ -396,39 +400,42 @@ export const getProductFacilityBatchesByQueryV2 = asyncHandler(async (req, res) 
             item.condition === "broken" ||
             String(item.condition || "").includes("damag");
           const resolvedScrapType = isBroken ? "BROKEN" : "EXPIRED";
-          const targetBatchNo = `${cleanBatchNo} [${resolvedScrapType}]`;
 
           const existingBatch = await Batch.findOne({
             workspaceId: req.workspaceId,
             branch_id: { $in: targetBranchIds },
             product: item.productId,
-            batchNo: targetBatchNo,
+            isIncoming: true,
+            $or: [
+              { batchNo: `${cleanBatchNo} [${resolvedScrapType}]` },
+              { batchNo: `${cleanBatchNo} [${resolvedScrapType}] [INCOMING]` },
+              { originalBatchNo: cleanBatchNo, scrapType: resolvedScrapType },
+            ],
           });
 
           if (!existingBatch) {
             const qty = Math.max(0, Number(item.returnQty || item.qty || 0));
             if (qty > 0) {
-              const newScrapBatch = new Batch({
+              await upsertIsolatedScrapBatch({
                 workspaceId: req.workspaceId,
-                branch_id: destBranch,
-                product: item.productId,
-                batchNo: targetBatchNo,
-                originalBatchNo: cleanBatchNo,
+                branchId: destBranch,
+                productId: item.productId,
+                baseBatchNo: cleanBatchNo,
                 scrapType: resolvedScrapType,
-                batchQty: 0,
-                scrapQty: qty,
-                brokenQty: isBroken ? qty : 0,
-                expiredQty: !isBroken ? qty : 0,
+                qty,
                 isIncoming: true,
-                sourceBranchId: ret.branchId,
-                sourceCompanyId: ret.companyId,
-                sourceConsignmentId: ret._id,
-                sourceTransferOrderNo: ret.debitNoteNo || ret.returnNo,
                 expiryDate: item.expiry || "",
-                mrp: item.mrp || 0,
-                rate: item.rate || 0,
+                batchDefaults: {
+                  mrp: item.mrp || 0,
+                  rate: item.rate || 0,
+                },
+                incomingMetadata: {
+                  sourceBranchId: ret.branchId,
+                  sourceCompanyId: ret.companyId,
+                  sourceConsignmentId: ret._id,
+                  sourceTransferOrderNo: ret.debitNoteNo || ret.returnNo,
+                },
               });
-              await newScrapBatch.save();
 
               await ProductFacility.updateOne(
                 {
@@ -663,10 +670,7 @@ export const getProductFacilityBatchesByQueryV2 = asyncHandler(async (req, res) 
       exp = "";
     }
     const baseCleanBatchNo =
-      b.originalBatchNo ||
-      (b.batchNo
-        ? b.batchNo.replace(/\s*\[(EXPIRED|BROKEN|SCRAP|FRESH_RETURN)\]/gi, "").trim()
-        : "");
+      b.originalBatchNo || stripScrapBatchTags(b.batchNo);
     const resolvedScrapType =
       b.scrapType ||
       (b.brokenQty > 0
@@ -924,98 +928,35 @@ export const moveBatchesToScrapBin = asyncHandler(async (req, res) => {
       sourceBatch.batchQty = Math.max(0, availableQty - qtyToMove);
       await sourceBatch.save(sessionOpt);
 
-      // 3. Resolve destination scrap batch
+      // 3. Resolve destination scrap batch (strictly isolated from incoming batches)
       const rawBatchNo = sourceBatch.batchNo || "";
       const baseBatchNo =
-        sourceBatch.originalBatchNo ||
-        rawBatchNo.replace(/\s*\[(EXPIRED|BROKEN|SCRAP)\]/gi, "").trim();
-      const targetBatchNo = `${baseBatchNo} [EXPIRED]`;
+        sourceBatch.originalBatchNo || stripScrapBatchTags(rawBatchNo);
       const productId = sourceBatch.product;
 
-      let scrapBatch = session
-        ? await Batch.findOne({
-            workspaceId: workspaceObjId,
-            branch_id: branchObjId,
-            product: productId,
-            batchNo: targetBatchNo,
-          }).session(session)
-        : await Batch.findOne({
-            workspaceId: workspaceObjId,
-            branch_id: branchObjId,
-            product: productId,
-            batchNo: targetBatchNo,
-          });
-
-      if (scrapBatch) {
-        scrapBatch.scrapQty = (Number(scrapBatch.scrapQty) || 0) + qtyToMove;
-        scrapBatch.expiredQty = (Number(scrapBatch.expiredQty) || 0) + qtyToMove;
-        scrapBatch.scrapType = "EXPIRED";
-        scrapBatch.originalBatchNo = baseBatchNo;
-        scrapBatch.isDeleted = false;
-        if (!scrapBatch.expiryDate && sourceBatch.expiryDate) {
-          scrapBatch.expiryDate = sourceBatch.expiryDate;
-        }
-        await scrapBatch.save(sessionOpt);
-      } else {
-        try {
-          const created = await Batch.create(
-            [
-              {
-                workspaceId: workspaceObjId,
-                branch_id: branchObjId,
-                product: productId,
-                batchNo: targetBatchNo,
-                originalBatchNo: baseBatchNo,
-                scrapType: "EXPIRED",
-                batchQty: 0,
-                scrapQty: qtyToMove,
-                brokenQty: 0,
-                expiredQty: qtyToMove,
-                mrp: sourceBatch.mrp || sourceBatch.MRP || 0,
-                MRP: sourceBatch.mrp || sourceBatch.MRP || 0,
-                rate: sourceBatch.rate || 0,
-                ptr: sourceBatch.ptr || 0,
-                pts: sourceBatch.pts || 0,
-                rateA: sourceBatch.rateA || sourceBatch.rate || 0,
-                rateB: sourceBatch.rateB || sourceBatch.rate || 0,
-                rateC: sourceBatch.rateC || sourceBatch.rate || 0,
-                expiryDate: sourceBatch.expiryDate || "",
-                pack: sourceBatch.pack || "PCS",
-                rack: sourceBatch.rack || "",
-                isDeleted: false,
-              },
-            ],
-            sessionOpt
-          );
-          scrapBatch = created[0];
-        } catch (createErr) {
-          if (createErr.code === 11000) {
-            scrapBatch = session
-              ? await Batch.findOne({
-                  workspaceId: workspaceObjId,
-                  branch_id: branchObjId,
-                  product: productId,
-                  batchNo: targetBatchNo,
-                }).session(session)
-              : await Batch.findOne({
-                  workspaceId: workspaceObjId,
-                  branch_id: branchObjId,
-                  product: productId,
-                  batchNo: targetBatchNo,
-                });
-            if (scrapBatch) {
-              scrapBatch.scrapQty = (Number(scrapBatch.scrapQty) || 0) + qtyToMove;
-              scrapBatch.expiredQty = (Number(scrapBatch.expiredQty) || 0) + qtyToMove;
-              scrapBatch.scrapType = "EXPIRED";
-              scrapBatch.originalBatchNo = baseBatchNo;
-              scrapBatch.isDeleted = false;
-              await scrapBatch.save(sessionOpt);
-            }
-          } else {
-            throw createErr;
-          }
-        }
-      }
+      const scrapBatch = await upsertIsolatedScrapBatch({
+        workspaceId: workspaceObjId,
+        branchId: branchObjId,
+        productId,
+        baseBatchNo,
+        scrapType: "EXPIRED",
+        qty: qtyToMove,
+        isIncoming: false,
+        expiryDate: sourceBatch.expiryDate || "",
+        session,
+        batchDefaults: {
+          mrp: sourceBatch.mrp || sourceBatch.MRP || 0,
+          MRP: sourceBatch.mrp || sourceBatch.MRP || 0,
+          rate: sourceBatch.rate || 0,
+          ptr: sourceBatch.ptr || 0,
+          pts: sourceBatch.pts || 0,
+          rateA: sourceBatch.rateA || sourceBatch.rate || 0,
+          rateB: sourceBatch.rateB || sourceBatch.rate || 0,
+          rateC: sourceBatch.rateC || sourceBatch.rate || 0,
+          pack: sourceBatch.pack || "PCS",
+          rack: sourceBatch.rack || "",
+        },
+      });
 
       // 4. Update ProductFacility
       await ProductFacility.findOneAndUpdate(
@@ -1045,7 +986,7 @@ export const moveBatchesToScrapBin = asyncHandler(async (req, res) => {
       movedItems.push({
         batchId: sourceBatch._id,
         batchNo: sourceBatch.batchNo,
-        targetBatchNo,
+        targetBatchNo: scrapBatch?.batchNo || `${baseBatchNo} [EXPIRED]`,
         qtyMoved: qtyToMove,
       });
     }
@@ -1301,117 +1242,41 @@ export const addExpiredBrokenStock = asyncHandler(async (req, res) => {
       await sourceBatch.save(sessionOpt);
     }
 
-    // Resolve target scrap batch tag and type
-    let tag = "[FRESH_RETURN]";
+    // Resolve target scrap batch type (strictly isolated from incoming batches)
     let targetScrapType = "FRESH_RETURN";
     if (canonicalReason === "BROKEN") {
-      tag = "[BROKEN]";
       targetScrapType = "BROKEN";
     } else if (canonicalReason === "EXPIRED") {
-      tag = "[EXPIRED]";
       targetScrapType = "EXPIRED";
     }
 
     const rawBatchNo = sourceBatch.batchNo || "";
     const baseBatchNo =
-      sourceBatch.originalBatchNo ||
-      rawBatchNo
-        .replace(/\s*\[(EXPIRED|BROKEN|SCRAP|FRESH_RETURN)\]/gi, "")
-        .trim();
-    const targetBatchNo = `${baseBatchNo} ${tag}`;
+      sourceBatch.originalBatchNo || stripScrapBatchTags(rawBatchNo);
 
-    let scrapBatch = session
-      ? await Batch.findOne({
-          workspaceId: workspaceObjId,
-          branch_id: branchObjId,
-          product: productObjId,
-          batchNo: targetBatchNo,
-        }).session(session)
-      : await Batch.findOne({
-          workspaceId: workspaceObjId,
-          branch_id: branchObjId,
-          product: productObjId,
-          batchNo: targetBatchNo,
-        });
-
-    if (scrapBatch) {
-      scrapBatch.scrapQty = (Number(scrapBatch.scrapQty) || 0) + quantity;
-      if (canonicalReason === "BROKEN") {
-        scrapBatch.brokenQty = (Number(scrapBatch.brokenQty) || 0) + quantity;
-      } else if (canonicalReason === "EXPIRED") {
-        scrapBatch.expiredQty = (Number(scrapBatch.expiredQty) || 0) + quantity;
-      }
-      scrapBatch.scrapType = targetScrapType;
-      scrapBatch.originalBatchNo = baseBatchNo;
-      scrapBatch.isDeleted = false;
-      if (!scrapBatch.expiryDate && sourceBatch.expiryDate) {
-        scrapBatch.expiryDate = sourceBatch.expiryDate;
-      }
-      await scrapBatch.save(sessionOpt);
-    } else {
-      try {
-        const created = await Batch.create(
-          [
-            {
-              workspaceId: workspaceObjId,
-              branch_id: branchObjId,
-              product: productObjId,
-              batchNo: targetBatchNo,
-              originalBatchNo: baseBatchNo,
-              scrapType: targetScrapType,
-              batchQty: 0,
-              scrapQty: quantity,
-              brokenQty: canonicalReason === "BROKEN" ? quantity : 0,
-              expiredQty: canonicalReason === "EXPIRED" ? quantity : 0,
-              mrp: sourceBatch.mrp || sourceBatch.MRP || 0,
-              MRP: sourceBatch.mrp || sourceBatch.MRP || 0,
-              rate: sourceBatch.rate || 0,
-              ptr: sourceBatch.ptr || 0,
-              pts: sourceBatch.pts || 0,
-              rateA: sourceBatch.rateA || sourceBatch.rate || 0,
-              rateB: sourceBatch.rateB || sourceBatch.rate || 0,
-              rateC: sourceBatch.rateC || sourceBatch.rate || 0,
-              expiryDate: sourceBatch.expiryDate || "",
-              pack: sourceBatch.pack || "PCS",
-              rack: sourceBatch.rack || "",
-              isDeleted: false,
-            },
-          ],
-          sessionOpt
-        );
-        scrapBatch = created[0];
-      } catch (createErr) {
-        if (createErr.code === 11000) {
-          scrapBatch = session
-            ? await Batch.findOne({
-                workspaceId: workspaceObjId,
-                branch_id: branchObjId,
-                product: productObjId,
-                batchNo: targetBatchNo,
-              }).session(session)
-            : await Batch.findOne({
-                workspaceId: workspaceObjId,
-                branch_id: branchObjId,
-                product: productObjId,
-                batchNo: targetBatchNo,
-              });
-          if (scrapBatch) {
-            scrapBatch.scrapQty = (Number(scrapBatch.scrapQty) || 0) + quantity;
-            if (canonicalReason === "BROKEN") {
-              scrapBatch.brokenQty = (Number(scrapBatch.brokenQty) || 0) + quantity;
-            } else if (canonicalReason === "EXPIRED") {
-              scrapBatch.expiredQty = (Number(scrapBatch.expiredQty) || 0) + quantity;
-            }
-            scrapBatch.scrapType = targetScrapType;
-            scrapBatch.originalBatchNo = baseBatchNo;
-            scrapBatch.isDeleted = false;
-            await scrapBatch.save(sessionOpt);
-          }
-        } else {
-          throw createErr;
-        }
-      }
-    }
+    const scrapBatch = await upsertIsolatedScrapBatch({
+      workspaceId: workspaceObjId,
+      branchId: branchObjId,
+      productId: productObjId,
+      baseBatchNo,
+      scrapType: targetScrapType,
+      qty: quantity,
+      isIncoming: false,
+      expiryDate: sourceBatch.expiryDate || "",
+      session,
+      batchDefaults: {
+        mrp: sourceBatch.mrp || sourceBatch.MRP || 0,
+        MRP: sourceBatch.mrp || sourceBatch.MRP || 0,
+        rate: sourceBatch.rate || 0,
+        ptr: sourceBatch.ptr || 0,
+        pts: sourceBatch.pts || 0,
+        rateA: sourceBatch.rateA || sourceBatch.rate || 0,
+        rateB: sourceBatch.rateB || sourceBatch.rate || 0,
+        rateC: sourceBatch.rateC || sourceBatch.rate || 0,
+        pack: sourceBatch.pack || "PCS",
+        rack: sourceBatch.rack || "",
+      },
+    });
 
     // Update ProductFacility
     const facilityInc = {

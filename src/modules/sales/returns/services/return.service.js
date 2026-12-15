@@ -27,6 +27,11 @@ import cashTransactionService from "../../../finance/treasury/cash-management/ca
 import Branch from "../../../organization/branches/models/branch.model.js";
 import { decomposeCashAmount } from "../../../parties/customers/services/customerAdvance.service.js";
 import PurchaseReturn from "../../../catalog/purchase-returns/models/purchaseReturn.model.js";
+import PurchaseBill from "../../../catalog/purchase-bills/models/purchaseBill.model.js";
+import {
+  stripScrapBatchTags,
+  upsertIsolatedScrapBatch,
+} from "../../../catalog/products/helpers/scrapBatch.helper.js";
 import { resolveCustomerHistoryScope } from "../../../parties/customers/helpers/customerHistoryScope.js";
 import Account from "../../../finance/chart-of-accounts/models/account.model.js";
 import voucherNumberService from "../../../finance/journal-vouchers/services/voucherNumber.service.js";
@@ -381,8 +386,7 @@ const restockReturnInventory = async (items, branchId, workspaceId, session, isS
     ).trim();
 
     // Clean base batch number from any existing tag
-    const baseBatchNo =
-      rawInputBatchNo.replace(/\s*\[(EXPIRED|BROKEN|SCRAP)\]/gi, "").trim() || "STANDARD";
+    const baseBatchNo = stripScrapBatchTags(rawInputBatchNo) || "STANDARD";
 
     let targetBatchNo = baseBatchNo;
     let targetScrapType = "NONE";
@@ -425,23 +429,39 @@ const restockReturnInventory = async (items, branchId, workspaceId, session, isS
 
     if (targetBranchId && workspaceObjId) {
       if (isScrapItem) {
-        // Look specifically for an existing scrap batch of this exact type (BROKEN or EXPIRED) in this branch
-        targetBatch = await Batch.findOne({
-          workspaceId: workspaceObjId,
-          branch_id: targetBranchId,
-          product: productObjId,
-          batchNo: targetBatchNo,
-        }).session(session);
+        const resolvedMrp = Number(item.mrp || sourceBatch?.mrp || sourceBatch?.MRP || 0);
+        const resolvedRate = Number(item.rate || item.price || sourceBatch?.rate || 0);
+        const resolvedRateA = Number(item.rateA || sourceBatch?.rateA || sourceBatch?.finalRateA || resolvedRate);
+        const resolvedRateB = Number(item.rateB || item.rateb || sourceBatch?.rateB || sourceBatch?.finalRateB || resolvedRate);
+        const resolvedRateC = Number(item.rateC || sourceBatch?.rateC || sourceBatch?.finalRateC || resolvedRate);
+        const resolvedExpiry = expiryDate || sourceBatch?.expiryDate || "";
 
-        if (!targetBatch) {
-          targetBatch = await Batch.findOne({
-            workspaceId: workspaceObjId,
-            branch_id: targetBranchId,
-            product: productObjId,
-            originalBatchNo: baseBatchNo,
-            scrapType: targetScrapType,
-          }).session(session);
-        }
+        targetBatch = await upsertIsolatedScrapBatch({
+          workspaceId: workspaceObjId,
+          branchId: targetBranchId,
+          productId: productObjId,
+          baseBatchNo,
+          scrapType: targetScrapType,
+          qty: qtyToRestock,
+          isIncoming: false,
+          expiryDate: resolvedExpiry,
+          session,
+          batchDefaults: {
+            mrp: resolvedMrp,
+            MRP: resolvedMrp,
+            rate: resolvedRate,
+            ptr: Number(sourceBatch?.ptr || 0),
+            pts: Number(sourceBatch?.pts || 0),
+            rateA: resolvedRateA,
+            rateB: resolvedRateB,
+            rateC: resolvedRateC,
+            finalRateA: resolvedRateA,
+            finalRateB: resolvedRateB,
+            finalRateC: resolvedRateC,
+            pack: item.pack || sourceBatch?.pack || "PCS",
+            rack: item.rack || sourceBatch?.rack || "",
+          },
+        });
       } else {
         // Resellable / general return: strictly target sellable shelf batch (scrapType: NONE or null)
         if (expiryDate) {
@@ -472,8 +492,10 @@ const restockReturnInventory = async (items, branchId, workspaceId, session, isS
       targetBatch = sourceBatch;
     }
 
-    // 5. Update Existing Batch or Create Brand New Batch in targetBranchId
-    if (targetBatch) {
+    // 5. Update Existing Batch or Create Brand New Batch in targetBranchId (sellable or global)
+    if (isScrapItem && targetBranchId && workspaceObjId) {
+      // Handled atomically by upsertIsolatedScrapBatch above
+    } else if (targetBatch) {
       if (isScrapItem) {
         targetBatch.scrapQty = (Number(targetBatch.scrapQty) || 0) + qtyToRestock;
         if (targetScrapType === "BROKEN") {
@@ -1585,6 +1607,288 @@ const getNextReturnNumber = async (companyId, workspaceId, { branchId, date }) =
 const escapeRegex = (str) =>
   String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+const stripReturnBatchTags = stripScrapBatchTags;
+
+/**
+ * Enrich inter-company PurchaseReturn items that are missing subSupplierName
+ * so SalesReturnDetailsDrawer displays supplier-grouped boxes accurately.
+ */
+const enrichProjectedReturnSubSuppliers = async ({
+  pr,
+  companyId,
+  workspaceId,
+  originCompany,
+  originCompanyId,
+  candidatePbIds = [],
+}) => {
+  const rawItems = Array.isArray(pr?.items) ? pr.items : [];
+  if (rawItems.length === 0) return rawItems;
+
+  const missingIndices = [];
+  rawItems.forEach((it, idx) => {
+    const existing = (
+      it?.subSupplierName ||
+      it?.subSupplier?.businessName ||
+      it?.subSupplier?.name ||
+      ""
+    ).trim();
+    if (!existing && (it?.productId || it?.productName)) {
+      missingIndices.push(idx);
+    }
+  });
+  if (missingIndices.length === 0) return rawItems;
+
+  const clonedItems = rawItems.map((it) => ({ ...it }));
+  const pbMap = new Map();
+  if (candidatePbIds.length > 0) {
+    try {
+      const bills = await PurchaseBill.find({ _id: { $in: candidatePbIds } })
+        .populate("supplierId", "businessName name gstNumber")
+        .select("companyId supplierId purchaseBillNo supplierInvoiceNo originCompanyId originSaleInvoiceId")
+        .lean();
+      (bills || []).forEach((b) => pbMap.set(String(b._id), b));
+    } catch {
+      // non-blocking
+    }
+  }
+
+  let resolveSubSupplierFn = null;
+  try {
+    const mod = await import("../../../catalog/purchase-returns/services/purchaseReturn.service.js");
+    resolveSubSupplierFn = mod?.resolveSubSupplierFromPurchaseBill || mod?.default?.resolveSubSupplierFromPurchaseBill || null;
+  } catch {
+    resolveSubSupplierFn = null;
+  }
+
+  // Build internal company exclusion set for receiving company fallback
+  const internalIds = new Set(
+    [companyId, originCompanyId].filter(Boolean).map((id) => String(id))
+  );
+  const internalNames = new Set();
+  const internalGsts = new Set();
+  if (originCompany?.name) internalNames.add(originCompany.name.trim().toLowerCase());
+  if (originCompany?.legalName) internalNames.add(originCompany.legalName.trim().toLowerCase());
+  if (originCompany?.gstin || originCompany?.gstNumber) {
+    internalGsts.add(String(originCompany.gstin || originCompany.gstNumber).trim().toUpperCase());
+  }
+
+  try {
+    const wsIds = [
+      ...new Set(
+        [workspaceId, pr?.workspaceId]
+          .filter((id) => id && mongoose.Types.ObjectId.isValid(id))
+          .map((id) => String(id))
+      ),
+    ];
+    if (wsIds.length > 0) {
+      const wsCompanies = await Company.find({
+        workspaceId: { $in: wsIds.map((id) => new mongoose.Types.ObjectId(id)) },
+        isDeleted: { $ne: true },
+      })
+        .select("_id name legalName gstin gstNumber")
+        .lean();
+      (wsCompanies || []).forEach((c) => {
+        if (c._id) internalIds.add(String(c._id));
+        if (c.name) internalNames.add(c.name.trim().toLowerCase());
+        if (c.legalName) internalNames.add(c.legalName.trim().toLowerCase());
+        const g = c.gstin || c.gstNumber;
+        if (g) internalGsts.add(String(g).trim().toUpperCase());
+      });
+    }
+  } catch {
+    // non-blocking
+  }
+
+  const isExternalSupplierDoc = (supp) => {
+    if (!supp || typeof supp !== "object") return false;
+    const sName = (supp.businessName || supp.name || "").trim();
+    if (!sName) return false;
+    if (supp._id && internalIds.has(String(supp._id))) return false;
+    if (internalNames.has(sName.toLowerCase())) return false;
+    if (supp.gstNumber && internalGsts.has(String(supp.gstNumber).trim().toUpperCase())) return false;
+    return true;
+  };
+
+  let receiverBranchIds = null;
+  const getReceiverBranchIds = async () => {
+    if (receiverBranchIds !== null) return receiverBranchIds;
+    try {
+      if (!companyId || !mongoose.Types.ObjectId.isValid(companyId)) {
+        receiverBranchIds = [];
+        return receiverBranchIds;
+      }
+      const branches = await Branch.find({
+        companyId: new mongoose.Types.ObjectId(companyId),
+        isDeleted: false,
+      })
+        .select("_id")
+        .lean();
+      receiverBranchIds = (branches || []).map((b) => b._id);
+    } catch {
+      receiverBranchIds = [];
+    }
+    return receiverBranchIds;
+  };
+
+  let hasEnrichedAny = false;
+  await Promise.all(
+    missingIndices.map(async (idx) => {
+      const item = clonedItems[idx];
+      const itemProductId = item.productId?._id || item.productId || null;
+      const pbId = item.purchaseBillId?._id || item.purchaseBillId || null;
+      const pb =
+        (pbId && pbMap.get(String(pbId))) ||
+        (item.purchaseBillNo
+          ? {
+              companyId: originCompanyId,
+              supplierId: pr.supplierId,
+              purchaseBillNo: item.purchaseBillNo,
+              supplierInvoiceNo: item.purchaseBillNo,
+            }
+          : null);
+
+      let resolved = null;
+      if (resolveSubSupplierFn && originCompanyId && itemProductId) {
+        try {
+          resolved = await resolveSubSupplierFn({
+            workspaceId: pr.workspaceId || workspaceId,
+            currentCompanyId: originCompanyId,
+            productId: itemProductId,
+            batchNo: item.batchNo,
+            purchaseBill: pb,
+            mainSupplier: pr.supplierId,
+          });
+        } catch {
+          resolved = null;
+        }
+      }
+
+      // Fallback: look directly in receiving company's own Batches / PurchaseBills
+      if (!resolved?.subSupplierName && companyId && mongoose.Types.ObjectId.isValid(companyId)) {
+        try {
+          const receiverCompObjId = new mongoose.Types.ObjectId(companyId);
+          const cleanBatch = stripReturnBatchTags(item.batchNo || item.batch);
+          const batchRegex = cleanBatch ? new RegExp(`^${escapeRegex(cleanBatch)}$`, "i") : null;
+
+          let targetProductId = itemProductId && mongoose.Types.ObjectId.isValid(itemProductId)
+            ? new mongoose.Types.ObjectId(itemProductId)
+            : null;
+
+          // Handle cross-workspace product lookup by productName when workspaces differ
+          if (
+            workspaceId &&
+            pr?.workspaceId &&
+            String(workspaceId) !== String(pr.workspaceId) &&
+            item.productName
+          ) {
+            const wsProd = await WorkspaceProduct.findOne({
+              workspaceId: new mongoose.Types.ObjectId(workspaceId),
+              name: new RegExp(`^${escapeRegex(String(item.productName).trim())}$`, "i"),
+              isDeleted: { $ne: true },
+            })
+              .select("_id")
+              .lean();
+            if (wsProd?._id) targetProductId = wsProd._id;
+          }
+
+          let supplierDoc = null;
+          if (targetProductId && batchRegex) {
+            const branchIds = await getReceiverBranchIds();
+            if (branchIds.length > 0) {
+              const batchMatch = await Batch.findOne({
+                ...(workspaceId && mongoose.Types.ObjectId.isValid(workspaceId)
+                  ? { workspaceId: new mongoose.Types.ObjectId(workspaceId) }
+                  : {}),
+                branch_id: { $in: branchIds },
+                product: targetProductId,
+                isIncoming: { $ne: true },
+                purchaseBillId: { $ne: null },
+                $or: [{ batchNo: batchRegex }, { originalBatchNo: batchRegex }],
+              })
+                .select("purchaseBillId")
+                .lean();
+              if (batchMatch?.purchaseBillId) {
+                const matchedPb = await PurchaseBill.findOne({
+                  _id: batchMatch.purchaseBillId,
+                  isDeleted: false,
+                })
+                  .populate("supplierId", "businessName name gstNumber")
+                  .select("supplierId")
+                  .lean();
+                if (isExternalSupplierDoc(matchedPb?.supplierId)) {
+                  supplierDoc = matchedPb.supplierId;
+                }
+              }
+            }
+          }
+
+          if (!supplierDoc && targetProductId && batchRegex) {
+            const directPb = await PurchaseBill.findOne({
+              ...(workspaceId && mongoose.Types.ObjectId.isValid(workspaceId)
+                ? { workspaceId: new mongoose.Types.ObjectId(workspaceId) }
+                : {}),
+              companyId: receiverCompObjId,
+              isDeleted: false,
+              items: { $elemMatch: { productId: targetProductId, batch: batchRegex } },
+            })
+              .populate("supplierId", "businessName name gstNumber")
+              .sort({ invoiceDate: -1, createdAt: -1 })
+              .select("supplierId")
+              .lean();
+            if (isExternalSupplierDoc(directPb?.supplierId)) {
+              supplierDoc = directPb.supplierId;
+            }
+          }
+
+          if (!supplierDoc && targetProductId) {
+            const latestPb = await PurchaseBill.findOne({
+              ...(workspaceId && mongoose.Types.ObjectId.isValid(workspaceId)
+                ? { workspaceId: new mongoose.Types.ObjectId(workspaceId) }
+                : {}),
+              companyId: receiverCompObjId,
+              isDeleted: false,
+              "items.productId": targetProductId,
+            })
+              .populate("supplierId", "businessName name gstNumber")
+              .sort({ invoiceDate: -1, createdAt: -1 })
+              .select("supplierId")
+              .lean();
+            if (isExternalSupplierDoc(latestPb?.supplierId)) {
+              supplierDoc = latestPb.supplierId;
+            }
+          }
+
+          if (supplierDoc) {
+            resolved = {
+              subSupplierId: supplierDoc._id ? String(supplierDoc._id) : null,
+              subSupplierName: (supplierDoc.businessName || supplierDoc.name || "").trim(),
+              subSupplierGst: supplierDoc.gstNumber || "",
+            };
+          }
+        } catch {
+          // non-blocking fallback
+        }
+      }
+
+      if (resolved?.subSupplierName) {
+        item.subSupplierId = resolved.subSupplierId || null;
+        item.subSupplierName = resolved.subSupplierName;
+        item.subSupplierGst = resolved.subSupplierGst || "";
+        hasEnrichedAny = true;
+      }
+    })
+  );
+
+  if (hasEnrichedAny && pr?._id && typeof PurchaseReturn?.updateOne === "function") {
+    PurchaseReturn.updateOne(
+      { _id: pr._id },
+      { $set: { items: clonedItems } }
+    ).catch(() => {});
+  }
+
+  return clonedItems;
+};
+
 /**
  * Project an incoming Inter-Company PurchaseReturn into the standard SalesReturn shape.
  * Represents the return transaction from the recipient company's perspective (Customer Sales Return).
@@ -1778,7 +2082,19 @@ export const projectPurchaseReturnToSalesReturn = async (pr, companyId, workspac
   }
 
   // 4. Map line items to full Sales Return format for Detail view
-  const mappedItems = (pr.items || []).map((it, idx) => {
+  const originCompanyId = originCompany?._id || pr.companyId?._id || pr.companyId || null;
+  const enrichedPrItems = isDbConnected
+    ? await enrichProjectedReturnSubSuppliers({
+        pr,
+        companyId,
+        workspaceId,
+        originCompany,
+        originCompanyId,
+        candidatePbIds,
+      })
+    : (pr.items || []);
+
+  const mappedItems = (enrichedPrItems || []).map((it, idx) => {
     let itemMotive = "general";
     const srcBin = String(it.sourceBin || "").toUpperCase();
     if (srcBin === "SCRAP_BROKEN" || srcBin.includes("BROKEN")) {
@@ -1861,10 +2177,18 @@ export const projectPurchaseReturnToSalesReturn = async (pr, companyId, workspac
     customerId: customer,
     customerName: customer.name || originName,
     customerGst: customer.gstNumber || originGst,
-    supplier: pr.supplier || null,
-    supplierId: pr.supplierId || null,
-    supplierName: pr.supplierName || (typeof pr.supplier === "object" ? pr.supplier?.businessName || pr.supplier?.name : null) || "",
-    supplierGst: pr.supplierGst || (typeof pr.supplier === "object" ? pr.supplier?.gstNumber : null) || "",
+    supplier: pr.supplier || (typeof pr.supplierId === "object" ? pr.supplierId : null) || null,
+    supplierId: pr.supplierId?._id || pr.supplierId || null,
+    supplierName:
+      pr.supplierName ||
+      (typeof pr.supplierId === "object" ? pr.supplierId?.businessName || pr.supplierId?.name : null) ||
+      (typeof pr.supplier === "object" ? pr.supplier?.businessName || pr.supplier?.name : null) ||
+      "",
+    supplierGst:
+      pr.supplierGst ||
+      (typeof pr.supplierId === "object" ? pr.supplierId?.gstNumber : null) ||
+      (typeof pr.supplier === "object" ? pr.supplier?.gstNumber : null) ||
+      "",
     originCompany: {
       _id: originCompany?._id || pr.companyId?._id || pr.companyId,
       name: originName,
@@ -2331,7 +2655,7 @@ const getAllCustomerReturns = async (companyId, workspaceId, filters = {}, pagin
       const icDocs = await PurchaseReturn.find(icFilter)
         .populate("companyId", "name legalName gstin gstNumber code address phone")
         .populate("branchId", "name branchCode address")
-        .populate("supplierId", "businessName gstNumber")
+        .populate("supplierId", "businessName name gstNumber")
         .populate("shippingDetails.destinationCompanyId", "name legalName gstin")
         .populate("shippingDetails.destinationBranchId", "name branchCode address phone")
         .lean();
@@ -2451,7 +2775,7 @@ const getReturnById = async (returnId, companyId, workspaceId) => {
       const prDoc = await PurchaseReturn.findOne(prQuery)
         .populate("companyId", "name legalName gstin gstNumber code address phone")
         .populate("branchId", "name branchCode address")
-        .populate("supplierId", "businessName gstNumber")
+        .populate("supplierId", "businessName name gstNumber")
         .populate("shippingDetails.destinationCompanyId", "name legalName gstin")
         .populate("shippingDetails.destinationBranchId", "name branchCode address phone")
         .lean();
@@ -2675,46 +2999,27 @@ const ingestFreshStockToStore = async (
       if (qtyToIngest <= 0) continue;
 
       if (isScrapDestination) {
-        const scrapBatchNo = `${cleanBatchNo} [FRESH_RETURN]`;
-        let scrapBatch = await Batch.findOne({
+        await upsertIsolatedScrapBatch({
           workspaceId: workspaceObjId,
-          branch_id: branchObjId,
-          product: productObjId,
-          batchNo: scrapBatchNo,
-        }).session(session);
-
-        if (scrapBatch) {
-          scrapBatch.scrapQty = (Number(scrapBatch.scrapQty) || 0) + qtyToIngest;
-          scrapBatch.scrapType = "FRESH_RETURN";
-          scrapBatch.isIncoming = true;
-          scrapBatch.sourceBranchId = salesReturn.branchId;
-          scrapBatch.sourceCompanyId = salesReturn.companyId;
-          scrapBatch.sourceTransferOrderNo = salesReturn.returnNo || salesReturn.invoiceNo;
-          scrapBatch.isDeleted = false;
-          await scrapBatch.save({ session });
-        } else {
-          scrapBatch = new Batch({
-            workspaceId: workspaceObjId,
-            branch_id: branchObjId,
-            product: productObjId,
-            batchNo: scrapBatchNo,
-            originalBatchNo: cleanBatchNo,
-            scrapType: "FRESH_RETURN",
-            batchQty: 0,
-            scrapQty: qtyToIngest,
-            brokenQty: 0,
-            expiredQty: 0,
-            isIncoming: true,
-            sourceBranchId: salesReturn.branchId,
-            sourceCompanyId: salesReturn.companyId,
-            sourceTransferOrderNo: salesReturn.returnNo || salesReturn.invoiceNo,
+          branchId: branchObjId,
+          productId: productObjId,
+          baseBatchNo: cleanBatchNo,
+          scrapType: "FRESH_RETURN",
+          qty: qtyToIngest,
+          isIncoming: true,
+          expiryDate: item.expiry || item.expDate || "",
+          session,
+          batchDefaults: {
             mrp: Number(item.mrp || item.price || item.rate || 0),
             MRP: Number(item.mrp || item.price || item.rate || 0),
             rate: Number(item.rate || item.price || 0),
-            expiryDate: item.expiry || item.expDate || "",
-          });
-          await scrapBatch.save({ session });
-        }
+          },
+          incomingMetadata: {
+            sourceBranchId: salesReturn.branchId,
+            sourceCompanyId: salesReturn.companyId,
+            sourceTransferOrderNo: salesReturn.returnNo || salesReturn.invoiceNo,
+          },
+        });
 
         let facility = await ProductFacility.findOne({
           workspaceId: workspaceObjId,
@@ -2966,53 +3271,29 @@ const quarantineScrapToStore = async (
       ).toLowerCase();
       const isBroken = motive === "broken" || motive.includes("damag");
       const resolvedScrapType = isBroken ? "BROKEN" : "EXPIRED";
-      const targetBatchNo = `${cleanBatchNo} [${resolvedScrapType}]`;
 
-      // 1. Find or create quarantine scrap batch in target branch
-      let scrapBatch = await Batch.findOne({
+      // 1. Find or create isolated incoming quarantine scrap batch in target branch
+      await upsertIsolatedScrapBatch({
         workspaceId: workspaceObjId,
-        branch_id: branchObjId,
-        product: productObjId,
-        batchNo: targetBatchNo,
-      }).session(session);
-
-      if (scrapBatch) {
-        scrapBatch.scrapQty = (Number(scrapBatch.scrapQty) || 0) + qtyToQuarantine;
-        if (resolvedScrapType === "BROKEN") {
-          scrapBatch.brokenQty = (Number(scrapBatch.brokenQty) || 0) + qtyToQuarantine;
-        } else {
-          scrapBatch.expiredQty = (Number(scrapBatch.expiredQty) || 0) + qtyToQuarantine;
-        }
-        scrapBatch.scrapType = resolvedScrapType;
-        scrapBatch.isIncoming = true;
-        scrapBatch.sourceBranchId = salesReturn.branchId;
-        scrapBatch.sourceCompanyId = salesReturn.companyId;
-        scrapBatch.sourceTransferOrderNo = salesReturn.returnNo || salesReturn.invoiceNo;
-        scrapBatch.isDeleted = false;
-        await scrapBatch.save({ session });
-      } else {
-        scrapBatch = new Batch({
-          workspaceId: workspaceObjId,
-          branch_id: branchObjId,
-          product: productObjId,
-          batchNo: targetBatchNo,
-          originalBatchNo: cleanBatchNo,
-          scrapType: resolvedScrapType,
-          batchQty: 0,
-          scrapQty: qtyToQuarantine,
-          brokenQty: resolvedScrapType === "BROKEN" ? qtyToQuarantine : 0,
-          expiredQty: resolvedScrapType === "EXPIRED" ? qtyToQuarantine : 0,
-          isIncoming: true,
-          sourceBranchId: salesReturn.branchId,
-          sourceCompanyId: salesReturn.companyId,
-          sourceTransferOrderNo: salesReturn.returnNo || salesReturn.invoiceNo,
+        branchId: branchObjId,
+        productId: productObjId,
+        baseBatchNo: cleanBatchNo,
+        scrapType: resolvedScrapType,
+        qty: qtyToQuarantine,
+        isIncoming: true,
+        expiryDate: item.expiry || item.expDate || "",
+        session,
+        batchDefaults: {
           mrp: Number(item.mrp || item.price || item.rate || 0),
           MRP: Number(item.mrp || item.price || item.rate || 0),
           rate: Number(item.rate || item.price || 0),
-          expiryDate: item.expiry || item.expDate || "",
-        });
-        await scrapBatch.save({ session });
-      }
+        },
+        incomingMetadata: {
+          sourceBranchId: salesReturn.branchId,
+          sourceCompanyId: salesReturn.companyId,
+          sourceTransferOrderNo: salesReturn.returnNo || salesReturn.invoiceNo,
+        },
+      });
 
       // 2. Increment ProductFacility scrap inventory
       let facility = await ProductFacility.findOne({

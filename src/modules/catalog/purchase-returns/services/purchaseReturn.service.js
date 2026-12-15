@@ -30,6 +30,10 @@ import { VOUCHER_STATUS } from "../../../finance/journal-vouchers/constants/vouc
 import interCompanyService from "../../../inter-company/services/interCompany.service.js";
 import inventoryAccountingService from "../../../finance/inventory-accounting/inventoryAccounting.service.js";
 import {
+  stripScrapBatchTags,
+  upsertIsolatedScrapBatch,
+} from "../../products/helpers/scrapBatch.helper.js";
+import {
   PURCHASE_RETURN_STATUS,
   RETURN_MOTIVE,
   SETTLEMENT_TYPE,
@@ -55,10 +59,7 @@ const formatExpiry = (val) => {
 const escapeRegex = (str) =>
   String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-const stripBatchTags = (batchNo) =>
-  String(batchNo || "")
-    .replace(/\s*\[(EXPIRED|BROKEN|SCRAP|IN|INCOMING|FRESH_RETURN)\]/gi, "")
-    .trim();
+const stripBatchTags = stripScrapBatchTags;
 
 const normalizePhone10 = (val) => {
   const digits = String(val || "").replace(/\D/g, "");
@@ -1897,6 +1898,59 @@ const createPurchaseReturn = async (
 
   const isInterCompany = Boolean(payload.isInterCompany) || Boolean(interCompanyDest);
 
+  // 2c. Enrich any items missing subSupplierName before persisting
+  const itemsToProcess = Array.isArray(items) ? items.map((it) => ({ ...it })) : [];
+  try {
+    const itemsNeedingSub = itemsToProcess.filter((it) => !it.subSupplierName && it.productId);
+    if (itemsNeedingSub.length > 0 && companyId) {
+      const pbIds = [
+        ...new Set(
+          itemsNeedingSub
+            .map((it) => it.purchaseBillId)
+            .filter((id) => id && mongoose.Types.ObjectId.isValid(id))
+            .map((id) => String(id))
+        ),
+      ];
+      const pbMap = new Map();
+      if (pbIds.length > 0 && typeof PurchaseBill?.find === "function") {
+        const bills = await PurchaseBill.find({ _id: { $in: pbIds } })
+          .populate("supplierId", "businessName name gstNumber")
+          .select("companyId supplierId purchaseBillNo supplierInvoiceNo originCompanyId originSaleInvoiceId")
+          .lean();
+        (bills || []).forEach((b) => pbMap.set(String(b._id), b));
+      }
+      await Promise.all(
+        itemsNeedingSub.map(async (item) => {
+          const pb =
+            (item.purchaseBillId && pbMap.get(String(item.purchaseBillId))) ||
+            (item.purchaseBillNo
+              ? {
+                  companyId,
+                  supplierId: supplier || supplierId,
+                  purchaseBillNo: item.purchaseBillNo,
+                  supplierInvoiceNo: item.purchaseBillNo,
+                }
+              : null);
+          const subMeta = await resolveSubSupplierFromPurchaseBill({
+            workspaceId,
+            currentCompanyId: companyId,
+            productId: item.productId,
+            batchNo: item.batchNo,
+            purchaseBill: pb,
+            mainSupplier: supplier,
+          });
+          if (subMeta?.subSupplierName) {
+            item.subSupplierId = subMeta.subSupplierId || null;
+            item.subSupplierName = subMeta.subSupplierName;
+            item.subSupplierGst = subMeta.subSupplierGst || "";
+          }
+        })
+      );
+    }
+  } catch {
+    // Non-blocking sub-supplier enrichment
+  }
+
   // 3. Process line items & calculate taxes
   const {
     processedItems,
@@ -1905,7 +1959,7 @@ const createPurchaseReturn = async (
     totalGst,
     roundOff,
     grandTotal,
-  } = computePurchaseReturnTotalsAndItems(items, { isIgst });
+  } = computePurchaseReturnTotalsAndItems(itemsToProcess, { isIgst });
 
   // 4. Generate Numbers
   const isCreditNote = settlementType === SETTLEMENT_TYPE.CREDIT_NOTE;
@@ -3796,57 +3850,21 @@ export const materializeConsignmentBatches = async (returnDoc, session = null) =
 
     // ────────────────────────────────────────────────────────────────────────
     // CASE C: Broken or Expired item arriving in consignment box
-    // Quarantined into destination branch's SCRAP BIN
+    // Quarantined into destination branch's SCRAP BIN (isolated from local scrap)
     // ────────────────────────────────────────────────────────────────────────
     const resolvedScrapType = isBroken ? "BROKEN" : "EXPIRED";
-    const targetBatchNo = `${cleanBatchNo} [${resolvedScrapType}]`;
 
-    let destBatch = await Batch.findOne({
+    await upsertIsolatedScrapBatch({
       workspaceId,
-      branch_id: destBranchId,
-      product: targetProductId,
-      batchNo: targetBatchNo,
-    }).session(session || null);
-
-    if (destBatch) {
-      destBatch.scrapQty = Number(destBatch.scrapQty || 0) + Number(item.returnQty);
-      if (resolvedScrapType === "BROKEN") {
-        destBatch.brokenQty = Number(destBatch.brokenQty || 0) + Number(item.returnQty);
-      } else {
-        destBatch.expiredQty = Number(destBatch.expiredQty || 0) + Number(item.returnQty);
-      }
-      destBatch.scrapType = resolvedScrapType;
-      destBatch.originalBatchNo = originalBatchNo;
-      destBatch.isIncoming = true;
-      destBatch.sourceBranchId = branchId;
-      destBatch.sourceCompanyId = returnDoc.companyId;
-      destBatch.sourceConsignmentId = returnDoc._id;
-      destBatch.sourceTransferOrderNo = returnDoc.debitNoteNo || returnDoc.returnNo;
-      if (!destBatch.expiryDate && resolvedExpiry) {
-        destBatch.expiryDate = resolvedExpiry;
-      }
-      if (resolvedDestPurchaseBillId) {
-        destBatch.purchaseBillId = resolvedDestPurchaseBillId;
-      }
-      await destBatch.save({ session: session || undefined });
-    } else {
-      destBatch = new Batch({
-        workspaceId,
-        branch_id: destBranchId,
-        product: targetProductId,
-        batchNo: targetBatchNo,
-        originalBatchNo,
-        scrapType: resolvedScrapType,
-        batchQty: 0,
-        scrapQty: Number(item.returnQty),
-        brokenQty: resolvedScrapType === "BROKEN" ? Number(item.returnQty) : 0,
-        expiredQty: resolvedScrapType === "EXPIRED" ? Number(item.returnQty) : 0,
-        isIncoming: true,
-        sourceBranchId: branchId,
-        sourceCompanyId: returnDoc.companyId,
-        sourceConsignmentId: returnDoc._id,
-        sourceTransferOrderNo: returnDoc.debitNoteNo || returnDoc.returnNo,
-        purchaseBillId: resolvedDestPurchaseBillId,
+      branchId: destBranchId,
+      productId: targetProductId,
+      baseBatchNo: originalBatchNo,
+      scrapType: resolvedScrapType,
+      qty: Number(item.returnQty),
+      isIncoming: true,
+      expiryDate: resolvedExpiry,
+      session: session || null,
+      batchDefaults: {
         mrp: sourceBatch?.mrp || sourceBatch?.MRP || item.mrp || 0,
         MRP: sourceBatch?.MRP || sourceBatch?.mrp || item.mrp || 0,
         ptr: sourceBatch?.ptr || item.rate || 0,
@@ -3861,10 +3879,15 @@ export const materializeConsignmentBatches = async (returnDoc, session = null) =
         rateD: sourceBatch?.rateD || 0,
         rateE: sourceBatch?.rateE || 0,
         rateAPercentage: sourceBatch?.rateAPercentage || 0,
-        expiryDate: resolvedExpiry,
-      });
-      await destBatch.save({ session: session || undefined });
-    }
+      },
+      incomingMetadata: {
+        sourceBranchId: branchId,
+        sourceCompanyId: returnDoc.companyId,
+        sourceConsignmentId: returnDoc._id,
+        sourceTransferOrderNo: returnDoc.debitNoteNo || returnDoc.returnNo,
+        purchaseBillId: resolvedDestPurchaseBillId,
+      },
+    });
 
     let destFacility = await ProductFacility.findOne({
       workspaceId,
@@ -4184,50 +4207,31 @@ const ingestFreshStockToStore = async (
       }
 
       if (isScrapDestination) {
-        const scrapBatchNo = `${cleanBatchNo} [FRESH_RETURN]`;
-        let scrapBatch = await Batch.findOne({
+        await upsertIsolatedScrapBatch({
           workspaceId: workspaceObjId,
-          branch_id: branchObjId,
-          product: productObjId,
-          batchNo: scrapBatchNo,
-        }).session(session);
-
-        if (scrapBatch) {
-          scrapBatch.scrapQty = (Number(scrapBatch.scrapQty) || 0) + qtyToIngest;
-          scrapBatch.scrapType = "FRESH_RETURN";
-          scrapBatch.isIncoming = true;
-          scrapBatch.sourceBranchId = returnDoc.branchId;
-          scrapBatch.sourceCompanyId = returnDoc.companyId;
-          scrapBatch.sourceTransferOrderNo = returnDoc.debitNoteNo || returnDoc.returnNo;
-          scrapBatch.isDeleted = false;
-          await scrapBatch.save({ session });
-        } else {
-          scrapBatch = new Batch({
-            workspaceId: workspaceObjId,
-            branch_id: branchObjId,
-            product: productObjId,
-            batchNo: scrapBatchNo,
-            originalBatchNo: cleanBatchNo,
-            scrapType: "FRESH_RETURN",
-            batchQty: 0,
-            scrapQty: qtyToIngest,
-            brokenQty: 0,
-            expiredQty: 0,
-            isIncoming: true,
-            sourceBranchId: returnDoc.branchId,
-            sourceCompanyId: returnDoc.companyId,
-            sourceTransferOrderNo: returnDoc.debitNoteNo || returnDoc.returnNo,
-            purchaseBillId: sourceBatch?.purchaseBillId || item.purchaseBillId || null,
+          branchId: branchObjId,
+          productId: productObjId,
+          baseBatchNo: cleanBatchNo,
+          scrapType: "FRESH_RETURN",
+          qty: qtyToIngest,
+          isIncoming: true,
+          expiryDate: item.expiry || sourceBatch?.expiryDate || "",
+          session,
+          batchDefaults: {
             mrp: sourceBatch?.mrp || sourceBatch?.MRP || item.mrp || 0,
             MRP: sourceBatch?.MRP || sourceBatch?.mrp || item.mrp || 0,
             ptr: sourceBatch?.ptr || item.rate || 0,
             pts: sourceBatch?.pts || 0,
             rate: sourceBatch?.rate || item.rate || 0,
             finalRateA: sourceBatch?.finalRateA || item.rate || 0,
-            expiryDate: item.expiry || sourceBatch?.expiryDate || "",
-          });
-          await scrapBatch.save({ session });
-        }
+          },
+          incomingMetadata: {
+            sourceBranchId: returnDoc.branchId,
+            sourceCompanyId: returnDoc.companyId,
+            sourceTransferOrderNo: returnDoc.debitNoteNo || returnDoc.returnNo,
+            purchaseBillId: sourceBatch?.purchaseBillId || item.purchaseBillId || null,
+          },
+        });
 
         let facility = await ProductFacility.findOne({
           workspaceId: workspaceObjId,
@@ -4525,7 +4529,6 @@ const quarantineScrapToStore = async (
         item.condition === "broken" ||
         String(item.condition || "").includes("damag");
       const resolvedScrapType = isBroken ? "BROKEN" : "EXPIRED";
-      const targetBatchNo = `${cleanBatchNo} [${resolvedScrapType}]`;
 
       // Find source batch if any to copy rates/expiry/mrp
       let sourceBatch = null;
@@ -4547,50 +4550,18 @@ const quarantineScrapToStore = async (
       const originalBatchNo = sourceBatch?.originalBatchNo || cleanBatchNo;
       const resolvedExpiry = item.expiry || sourceBatch?.expiryDate || "";
 
-      // 1. Find or create quarantine scrap batch in target branch
-      let scrapBatch = await Batch.findOne({
+      // 1. Find or create isolated incoming quarantine scrap batch in target branch
+      await upsertIsolatedScrapBatch({
         workspaceId: workspaceObjId,
-        branch_id: branchObjId,
-        product: productObjId,
-        batchNo: targetBatchNo,
-      }).session(session);
-
-      if (scrapBatch) {
-        scrapBatch.scrapQty = (Number(scrapBatch.scrapQty) || 0) + qtyToQuarantine;
-        if (resolvedScrapType === "BROKEN") {
-          scrapBatch.brokenQty = (Number(scrapBatch.brokenQty) || 0) + qtyToQuarantine;
-        } else {
-          scrapBatch.expiredQty = (Number(scrapBatch.expiredQty) || 0) + qtyToQuarantine;
-        }
-        scrapBatch.scrapType = resolvedScrapType;
-        scrapBatch.originalBatchNo = originalBatchNo;
-        scrapBatch.isIncoming = true;
-        scrapBatch.sourceBranchId = returnDoc.branchId;
-        scrapBatch.sourceCompanyId = returnDoc.companyId;
-        scrapBatch.sourceConsignmentId = returnDoc._id;
-        scrapBatch.sourceTransferOrderNo = returnDoc.debitNoteNo || returnDoc.returnNo;
-        scrapBatch.isDeleted = false;
-        if (!scrapBatch.expiryDate && resolvedExpiry) {
-          scrapBatch.expiryDate = resolvedExpiry;
-        }
-        await scrapBatch.save({ session });
-      } else {
-        scrapBatch = new Batch({
-          workspaceId: workspaceObjId,
-          branch_id: branchObjId,
-          product: productObjId,
-          batchNo: targetBatchNo,
-          originalBatchNo,
-          scrapType: resolvedScrapType,
-          batchQty: 0,
-          scrapQty: qtyToQuarantine,
-          brokenQty: resolvedScrapType === "BROKEN" ? qtyToQuarantine : 0,
-          expiredQty: resolvedScrapType === "EXPIRED" ? qtyToQuarantine : 0,
-          isIncoming: true,
-          sourceBranchId: returnDoc.branchId,
-          sourceCompanyId: returnDoc.companyId,
-          sourceConsignmentId: returnDoc._id,
-          sourceTransferOrderNo: returnDoc.debitNoteNo || returnDoc.returnNo,
+        branchId: branchObjId,
+        productId: productObjId,
+        baseBatchNo: originalBatchNo,
+        scrapType: resolvedScrapType,
+        qty: qtyToQuarantine,
+        isIncoming: true,
+        expiryDate: resolvedExpiry,
+        session,
+        batchDefaults: {
           mrp: sourceBatch?.mrp || sourceBatch?.MRP || item.mrp || 0,
           MRP: sourceBatch?.MRP || sourceBatch?.mrp || item.mrp || 0,
           ptr: sourceBatch?.ptr || item.rate || 0,
@@ -4605,10 +4576,14 @@ const quarantineScrapToStore = async (
           rateD: sourceBatch?.rateD || 0,
           rateE: sourceBatch?.rateE || 0,
           rateAPercentage: sourceBatch?.rateAPercentage || 0,
-          expiryDate: resolvedExpiry,
-        });
-        await scrapBatch.save({ session });
-      }
+        },
+        incomingMetadata: {
+          sourceBranchId: returnDoc.branchId,
+          sourceCompanyId: returnDoc.companyId,
+          sourceConsignmentId: returnDoc._id,
+          sourceTransferOrderNo: returnDoc.debitNoteNo || returnDoc.returnNo,
+        },
+      });
 
       // 2. Increment ProductFacility scrap inventory
       let facility = await ProductFacility.findOne({

@@ -6,6 +6,10 @@ import branchRepository from "../../organization/branches/repositories/branch.re
 import financialPeriodRepository from "../../finance/financial-periods/repositories/financialPeriod.repository.js";
 import { getBranchInitials } from "../../../utils/branchInitials.js";
 import ApiError from "../../../utils/ApiError.js";
+import {
+  stripScrapBatchTags,
+  upsertIsolatedScrapBatch,
+} from "../../catalog/products/helpers/scrapBatch.helper.js";
 
 /**
  * Generates a branch-wise sequential transfer order number.
@@ -185,9 +189,7 @@ export const createTransferOrder = async (
       const originalBatchNo =
         item.originalBatchNo ||
         batch.originalBatchNo ||
-        (batch.batchNo
-          ? batch.batchNo.replace(/\s*\[(EXPIRED|BROKEN|SCRAP)\]/gi, "").trim()
-          : item.batchNo);
+        (batch.batchNo ? stripScrapBatchTags(batch.batchNo) : item.batchNo);
 
       if (isItemScrap) {
         // Check if scrap bin has sufficient stock
@@ -352,50 +354,19 @@ export const receiveTransferOrder = async (workspaceId, transferOrderId, user) =
         const originalBatchNo =
           item.originalBatchNo ||
           sourceBatch.originalBatchNo ||
-          (sourceBatch.batchNo
-            ? sourceBatch.batchNo.replace(/\s*\[(EXPIRED|BROKEN|SCRAP)\]/gi, "").trim()
-            : item.batchNo);
+          (sourceBatch.batchNo ? stripScrapBatchTags(sourceBatch.batchNo) : item.batchNo);
 
-        const targetBatchNo = `${originalBatchNo} [${resolvedScrapType}]`;
-
-        let destBatch = await Batch.findOne({
+        await upsertIsolatedScrapBatch({
           workspaceId,
-          branch_id: transferOrder.destinationBranchId,
-          product: item.product,
-          batchNo: targetBatchNo,
-        }).session(session);
-
-        if (destBatch) {
-          destBatch.scrapQty = (destBatch.scrapQty || 0) + item.transferQty;
-          if (resolvedScrapType === "BROKEN") {
-            destBatch.brokenQty = (destBatch.brokenQty || 0) + item.transferQty;
-          } else {
-            destBatch.expiredQty = (destBatch.expiredQty || 0) + item.transferQty;
-          }
-          destBatch.scrapType = resolvedScrapType;
-          destBatch.originalBatchNo = originalBatchNo;
-          destBatch.isIncoming = true;
-          destBatch.sourceBranchId = transferOrder.sourceBranchId;
-          destBatch.sourceTransferOrderId = transferOrder._id;
-          destBatch.sourceTransferOrderNo = transferOrder.transferNo;
-          await destBatch.save({ session });
-        } else {
-          destBatch = new Batch({
-            workspaceId,
-            branch_id: transferOrder.destinationBranchId,
-            product: item.product,
-            batchNo: targetBatchNo,
-            originalBatchNo,
-            scrapType: resolvedScrapType,
-            batchQty: 0, // IMPORTANT: Sellable shelf stock remains 0!
-            scrapQty: item.transferQty,
-            brokenQty: resolvedScrapType === "BROKEN" ? item.transferQty : 0,
-            expiredQty: resolvedScrapType === "EXPIRED" ? item.transferQty : 0,
-            isIncoming: true,
-            sourceBranchId: transferOrder.sourceBranchId,
-            sourceTransferOrderId: transferOrder._id,
-            sourceTransferOrderNo: transferOrder.transferNo,
-            purchaseBillId: sourceBatch.purchaseBillId || null,
+          branchId: transferOrder.destinationBranchId,
+          productId: item.product,
+          baseBatchNo: originalBatchNo,
+          scrapType: resolvedScrapType,
+          qty: item.transferQty,
+          isIncoming: true,
+          expiryDate: sourceBatch.expiryDate || "",
+          session,
+          batchDefaults: {
             mrp: sourceBatch.mrp,
             MRP: sourceBatch.MRP,
             ptr: sourceBatch.ptr,
@@ -407,10 +378,14 @@ export const receiveTransferOrder = async (workspaceId, transferOrderId, user) =
             rateA: sourceBatch.rateA,
             rateB: sourceBatch.rateB,
             rateC: sourceBatch.rateC,
-            expiryDate: sourceBatch.expiryDate,
-          });
-          await destBatch.save({ session });
-        }
+          },
+          incomingMetadata: {
+            sourceBranchId: transferOrder.sourceBranchId,
+            sourceTransferOrderId: transferOrder._id,
+            sourceTransferOrderNo: transferOrder.transferNo,
+            purchaseBillId: sourceBatch.purchaseBillId || null,
+          },
+        });
 
         // Update destination product facility scrap quantity
         let destFacility = await ProductFacility.findOne({
