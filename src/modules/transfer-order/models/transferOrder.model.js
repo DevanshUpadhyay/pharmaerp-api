@@ -35,6 +35,21 @@ const transferOrderItemSchema = new mongoose.Schema(
       required: true,
       min: [1, "Transfer quantity must be at least 1"],
     },
+    supplierName: {
+      type: String,
+      trim: true,
+      default: "",
+    },
+    companyName: {
+      type: String,
+      trim: true,
+      default: "",
+    },
+    rack: {
+      type: String,
+      trim: true,
+      default: "",
+    },
   },
   { _id: true } // keep id for items in case they need to be updated
 );
@@ -82,6 +97,47 @@ const transferOrderSchema = new mongoose.Schema(
       type: String,
       trim: true,
       default: "",
+    },
+    packingDetails: {
+      packingMode: {
+        type: String,
+        enum: ["GROUPED", "CONSOLIDATED"],
+        default: "GROUPED",
+      },
+      groupBy: {
+        type: String,
+        trim: true,
+        default: "supplier",
+      },
+      includeMasterLabel: {
+        type: Boolean,
+        default: true,
+      },
+      boxCount: {
+        type: Number,
+        default: 1,
+        min: 1,
+      },
+      courierName: {
+        type: String,
+        trim: true,
+        default: "",
+      },
+      packageNotes: {
+        type: String,
+        trim: true,
+        default: "",
+      },
+      boxes: [
+        {
+          boxNumber: Number,
+          key: String,
+          title: String,
+          subtitle: String,
+          itemCount: Number,
+          totalQty: Number,
+        },
+      ],
     },
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,

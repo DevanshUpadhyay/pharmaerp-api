@@ -99,6 +99,31 @@ export const generateBranchTransferNo = async (
   return finalTransferNo;
 };
 
+const normalizePackingDetails = (raw) => {
+  if (!raw || typeof raw !== "object") return undefined;
+  const packingMode = raw.packingMode === "CONSOLIDATED" ? "CONSOLIDATED" : "GROUPED";
+  const boxes = Array.isArray(raw.boxes)
+    ? raw.boxes.map((b, idx) => ({
+        boxNumber: Math.max(1, Number(b?.boxNumber) || idx + 1),
+        key: String(b?.key || `box-${idx + 1}`).trim(),
+        title: String(b?.title || `Box ${idx + 1}`).trim(),
+        subtitle: String(b?.subtitle || "").trim(),
+        itemCount: Math.max(0, Number(b?.itemCount) || 0),
+        totalQty: Math.max(0, Number(b?.totalQty) || 0),
+      }))
+    : [];
+
+  return {
+    packingMode,
+    groupBy: String(raw.groupBy || "supplier").trim(),
+    includeMasterLabel: raw.includeMasterLabel !== false,
+    boxCount: Math.max(1, Number(raw.boxCount) || boxes.length || 1),
+    courierName: String(raw.courierName || "").trim(),
+    packageNotes: String(raw.packageNotes || "").trim(),
+    boxes,
+  };
+};
+
 export const createTransferOrder = async (
   workspaceId,
   data,
@@ -112,6 +137,7 @@ export const createTransferOrder = async (
     items,
     remarks,
     transferType = "STANDARD",
+    packingDetails,
   } = data;
 
   if (!items || items.length === 0) {
@@ -282,8 +308,13 @@ export const createTransferOrder = async (
         scrapType: resolvedScrapType,
         sourceBin,
         transferQty: item.transferQty,
+        supplierName: String(item.supplierName || "").trim(),
+        companyName: String(item.companyName || "").trim(),
+        rack: String(item.rack || "").trim(),
       });
     }
+
+    const normalizedPacking = normalizePackingDetails(packingDetails);
 
     const transferOrder = new TransferOrder({
       workspaceId,
@@ -296,6 +327,7 @@ export const createTransferOrder = async (
       status: "IN_TRANSIT",
       items: preparedItems,
       remarks,
+      ...(normalizedPacking ? { packingDetails: normalizedPacking } : {}),
       createdBy: user._id,
     });
 
@@ -626,7 +658,7 @@ export const cancelTransferOrder = async (
       .populate("createdBy", "name")
       .populate("receivedBy", "name")
       .populate({ path: "cancelledBy", select: "name", strictPopulate: false })
-      .populate("items.product", "name")
+      .populate("items.product", "name manufacturer marketer rack pack")
       .lean();
   } catch (error) {
     await session.abortTransaction();
@@ -641,7 +673,7 @@ export const updateTransferOrder = async (
   data,
   user
 ) => {
-  const { destinationBranchId, items, remarks } = data;
+  const { destinationBranchId, items, remarks, packingDetails } = data;
 
   const session = await mongoose.startSession();
   session.startTransaction();
@@ -676,6 +708,13 @@ export const updateTransferOrder = async (
 
     if (remarks !== undefined) {
       transferOrder.remarks = remarks;
+    }
+
+    if (packingDetails !== undefined) {
+      const normalizedPacking = normalizePackingDetails(packingDetails);
+      if (normalizedPacking) {
+        transferOrder.packingDetails = normalizedPacking;
+      }
     }
 
     // If items are being modified, restore old stock first and then deduct new stock
@@ -760,7 +799,7 @@ export const updateTransferOrder = async (
       .populate("createdBy", "name")
       .populate("receivedBy", "name")
       .populate({ path: "cancelledBy", select: "name", strictPopulate: false })
-      .populate("items.product", "name")
+      .populate("items.product", "name manufacturer marketer rack pack")
       .lean();
   } catch (error) {
     await session.abortTransaction();
@@ -848,7 +887,7 @@ export const getTransferOrderById = async (workspaceId, transferOrderId) => {
     .populate("createdBy", "name")
     .populate("receivedBy", "name")
     .populate({ path: "cancelledBy", select: "name", strictPopulate: false })
-    .populate("items.product", "name")
+    .populate("items.product", "name manufacturer marketer rack pack")
     .lean();
 
   if (!transferOrder) {
