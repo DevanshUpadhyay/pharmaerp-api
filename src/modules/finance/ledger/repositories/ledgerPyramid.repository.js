@@ -35,7 +35,9 @@ const resolveExcludedBranchCashIds = async (workspaceId, companyId, branchId) =>
     workspaceId: new mongoose.Types.ObjectId(workspaceId),
     isDeleted: false,
     accountCategory: "CASH",
-    accountCode: { $nin: ["SYS-COUNTER-CASH", "SYS-CASH-IN-TRANSIT"] },
+    accountCode: {
+      $nin: ["SYS-COUNTER-CASH", "SYS-CASH-IN-TRANSIT", "SYS-BRANCH-CASH-TRANSIT"],
+    },
   };
   if (companyId && mongoose.Types.ObjectId.isValid(companyId)) {
     cashFilter.companyId = new mongoose.Types.ObjectId(companyId);
@@ -341,8 +343,9 @@ const getGroupsByNatureWithSummary = async (
 
   const [matchedGroups, allNatureGroups, accountStatsByGroup] = await Promise.all([
     AccountGroup.find(groupQuery)
-      .populate("parentGroupId", "groupName groupCode")
+      .populate("parentGroupId", "groupName groupCode nature")
       .populate("companyId", "name code")
+      .populate("createdBy", "name email")
       .sort({ groupName: 1 })
       .lean(),
     filters.search || (filters.status && filters.status !== "all") || filters.parentGroupId
@@ -489,6 +492,7 @@ const findGroupByIdAndScope = async (accountGroupId, workspaceId, companyId = nu
   return AccountGroup.findOne(query)
     .populate("parentGroupId", "groupName groupCode nature")
     .populate("companyId", "name code")
+    .populate("createdBy", "name email")
     .lean();
 };
 

@@ -14,6 +14,7 @@ import BankTransaction from "../../treasury/bank-management/bank-transactions/mo
 import { BANK_TRANSACTION_STATUS } from "../../treasury/bank-management/bank-transactions/constants/bankTransaction.constant.js";
 import sequenceCounterService from "../../shared/sequenceCounter.service.js";
 import { getISTDateString, getISTDayBounds, getISTParts } from "../../../../utils/istDate.js";
+import Employee from "../../../employees/models/employee.model.js";
 import Expense from "../models/expense.model.js";
 import ExpenseCategory from "../models/expenseCategory.model.js";
 import expenseRepository from "../repositories/expense.repository.js";
@@ -308,6 +309,7 @@ const createExpense = async (
         paymentInput: { ...payload.initialPayment, amount: payAmt },
         fallbackBranchId: effectiveBranchId,
         isBusinessLevel: !isStoreLevel,
+        directCashPosting: categoryKind === EXPENSE_CATEGORY_KIND.SALARY,
         session,
       });
     }
@@ -522,6 +524,8 @@ const postDraftExpense = async (
         paymentInput: { ...payload.initialPayment, amount: payAmt },
         fallbackBranchId: expense.branchId || branchId,
         isBusinessLevel: !isStoreLevel,
+        directCashPosting:
+          expense.categoryKind === EXPENSE_CATEGORY_KIND.SALARY || Boolean(expense.employeeId),
         session,
       });
     }
@@ -815,6 +819,8 @@ const payExpense = async (
       paymentInput: { ...paymentInput, amount: payAmt },
       fallbackBranchId: expense.branchId || branchId,
       isBusinessLevel: !isStoreLevel,
+      directCashPosting:
+        expense.categoryKind === EXPENSE_CATEGORY_KIND.SALARY || Boolean(expense.employeeId),
       session,
     });
 
@@ -1031,6 +1037,46 @@ const cancelExpense = async (
       }
     }
 
+    if (expense.status === EXPENSE_STATUS.POSTED && expense.employeeId && expense.salaryMeta?.paymentNature) {
+      const emp = await Employee.findOne({ _id: expense.employeeId }).session(session);
+      if (emp) {
+        const nature = expense.salaryMeta.paymentNature;
+        if (nature === "ADVANCE" || nature === "SALARY_ADVANCE") {
+          const advanceIssued = round2(expense.paidAmount || expense.totalAmount || 0);
+          if (Number(emp.advanceBalance || 0) + 0.01 < advanceIssued) {
+            throw new ApiError(
+              409,
+              "Cannot cancel this salary advance because part of it has already been recovered in a subsequent salary voucher. Cancel the recovering salary voucher first."
+            );
+          }
+          emp.advanceBalance = round2(Math.max(0, Number(emp.advanceBalance || 0) - advanceIssued));
+        } else if (Number(expense.salaryMeta.advanceRecoveredAmount || 0) > 0) {
+          emp.advanceBalance = round2(
+            Number(emp.advanceBalance || 0) + Number(expense.salaryMeta.advanceRecoveredAmount || 0)
+          );
+        }
+
+        if (nature === "SALARY" || nature === "MONTHLY_SALARY") {
+          const latestRemaining = await Expense.findOne({
+            workspaceId,
+            employeeId: emp._id,
+            _id: { $ne: expense._id },
+            isDeleted: false,
+            status: { $ne: EXPENSE_STATUS.CANCELLED },
+            "salaryMeta.paymentNature": { $in: ["SALARY", "MONTHLY_SALARY"] },
+          })
+            .sort({ expenseDate: -1 })
+            .select("expenseDate salaryMeta.payPeriodMonth")
+            .session(session);
+
+          emp.lastSalaryPaidAt = latestRemaining?.expenseDate || null;
+          emp.lastSalaryPeriodMonth = latestRemaining?.salaryMeta?.payPeriodMonth || null;
+        }
+
+        await emp.save({ session });
+      }
+    }
+
     expense.status = EXPENSE_STATUS.CANCELLED;
     expense.cancelledAt = new Date();
     expense.cancelledBy = actor.id;
@@ -1179,39 +1225,6 @@ const getExpenseById = async (
   };
 };
 
-const getExpenseLedger = async (
-  workspaceId,
-  companyId,
-  query = {},
-  { branchId = null, isStoreLevel = false } = {}
-) => {
-  let accountId = query.accountId;
-  if ((!accountId || accountId === "all") && query.categoryId && mongoose.Types.ObjectId.isValid(query.categoryId)) {
-    const cat = await ExpenseCategory.findOne({
-      _id: query.categoryId,
-      workspaceId,
-      ...(companyId ? { companyId } : {}),
-      isDeleted: false,
-    })
-      .select("ledgerAccountId")
-      .lean();
-    if (cat?.ledgerAccountId) {
-      accountId = String(cat.ledgerAccountId);
-    }
-  }
-
-  return expenseRepository.getExpenseLedger(
-    workspaceId,
-    companyId,
-    {
-      ...query,
-      accountId,
-      branchId: isStoreLevel ? branchId : query.branchId,
-    },
-    { page: query.page, limit: query.limit }
-  );
-};
-
 export default {
   resolveExpenseDate,
   createExpense,
@@ -1222,5 +1235,4 @@ export default {
   deleteDraftExpense,
   listExpenses,
   getExpenseById,
-  getExpenseLedger,
 };

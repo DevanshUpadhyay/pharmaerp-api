@@ -1,5 +1,7 @@
 import mongoose from "mongoose";
 import ApiError from "../../../../utils/ApiError.js";
+import Account from "../../chart-of-accounts/models/account.model.js";
+import AccountBalance from "../../account-balances/models/accountBalance.model.js";
 import BankAccount from "../../treasury/bank-management/bank-accounts/models/bankAccount.model.js";
 import BankTransaction from "../../treasury/bank-management/bank-transactions/models/bankTransaction.model.js";
 import {
@@ -24,7 +26,11 @@ import findOrCreateSystemAccount, {
   getCounterCashClearingAccount,
 } from "../../treasury/shared/findOrCreateSystemAccount.js";
 import sequenceCounterService from "../../shared/sequenceCounter.service.js";
-import { assertActiveTodaySession } from "../../../operations/shared/sessionGuard.js";
+import {
+  assertActiveTodaySession,
+  isBusinessDayForTodayIST,
+  isShiftForTodayIST,
+} from "../../../operations/shared/sessionGuard.js";
 import { BusinessDay } from "../../../operations/business-days/businessDay.model.js";
 import { Shift } from "../../../operations/shifts/shift.model.js";
 import { getISTParts } from "../../../../utils/istDate.js";
@@ -186,6 +192,43 @@ const mapExpenseModeToBankType = (mode) => {
 };
 
 /**
+ * Computes signed ledger balance for a company BankAccount (`dr` positive, `cr` negative).
+ */
+export const getBankAccountAvailableBalance = async ({
+  workspaceId,
+  companyId,
+  bankAccount,
+  session = null,
+}) => {
+  const ledgerId = bankAccount?.ledgerAccountId?._id || bankAccount?.ledgerAccountId;
+  if (!ledgerId) return 0;
+
+  let balQuery = AccountBalance.findOne({
+    accountId: ledgerId,
+    companyId: bankAccount.companyId || companyId,
+    workspaceId,
+  }).select("balance balanceType");
+  if (session) balQuery = balQuery.session(session);
+  const balDoc = await balQuery.lean();
+
+  if (balDoc) {
+    const abs = round2(balDoc.balance || 0);
+    const type = String(balDoc.balanceType || "dr").toLowerCase();
+    return type === "dr" ? abs : -abs;
+  }
+
+  let accQuery = Account.findById(ledgerId).select("openingBalance openingBalanceType");
+  if (session) accQuery = accQuery.session(session);
+  const accDoc = await accQuery.lean();
+  if (accDoc) {
+    const abs = round2(accDoc.openingBalance || 0);
+    const type = String(accDoc.openingBalanceType || "dr").toLowerCase();
+    return type === "dr" ? abs : -abs;
+  }
+  return 0;
+};
+
+/**
  * Resolves the credit ledger account & pre-validates payment source BEFORE posting JV.
  */
 export const preparePaymentSource = async ({
@@ -195,7 +238,8 @@ export const preparePaymentSource = async ({
   paymentInput,
   fallbackBranchId = null,
   isBusinessLevel = false,
-  session,
+  directCashPosting = false,
+  session = null,
 }) => {
   const payAmount = round2(paymentInput.amount);
   if (!Number.isFinite(payAmount) || payAmount <= 0) {
@@ -238,31 +282,84 @@ export const preparePaymentSource = async ({
     let settlementStatus = CASH_SETTLEMENT_STATUS.DIRECT;
 
     if (partition === EXPENSE_CASH_PARTITION.RUNNING) {
-      const active = await assertActiveTodaySession({
-        branchId,
-        companyId,
-        operationLabel: "pay cash expense",
-        session,
-        requireShift: true,
-        requireBusinessDay: true,
-      });
-      shift = active.shift;
-      businessDay = active.businessDay;
+      if (directCashPosting) {
+        // Direct salary/advance Cash posting: NEVER wait for Shift or BusinessDay open/close!
+        // Still guard mid-"closing" drawer count locks and attach active today session IDs if open.
+        const activeDay = await BusinessDay.findOne({
+          branchId,
+          ...(companyId ? { companyId } : {}),
+          status: { $in: ["open", "closing"] },
+        })
+          .select("_id status istDate businessDate")
+          .session(session);
+        if (activeDay?.status === "closing") {
+          const err = new ApiError(
+            409,
+            "Business Day closing is currently in progress. Wait a moment or pay via Bank Account."
+          );
+          err.code = "BUSINESS_DAY_CLOSING_IN_PROGRESS";
+          throw err;
+        }
 
-      await branchCashRepository.validateSufficientRunningDenominations(
-        branchId,
-        companyId,
-        cleanDenoms,
-        { session }
-      );
-      const counterCashAccount = await getCounterCashClearingAccount(
-        workspaceId,
-        companyId,
-        userId,
-        session
-      );
-      creditAccountId = counterCashAccount._id;
-      settlementStatus = CASH_SETTLEMENT_STATUS.PENDING_DAY_CLOSE;
+        const activeShift = await Shift.findOne({
+          branchId,
+          ...(companyId ? { companyId } : {}),
+          status: { $in: ["open", "closing"] },
+        })
+          .select("_id status istDate date businessDayId")
+          .session(session);
+        if (activeShift?.status === "closing") {
+          const err = new ApiError(
+            409,
+            "Shift closing is currently in progress. Wait a moment or pay via Bank Account."
+          );
+          err.code = "SHIFT_CLOSING_IN_PROGRESS";
+          throw err;
+        }
+
+        if (activeDay && activeDay.status === "open" && isBusinessDayForTodayIST(activeDay)) {
+          businessDay = activeDay;
+        }
+        if (activeShift && activeShift.status === "open" && isShiftForTodayIST(activeShift)) {
+          shift = activeShift;
+        }
+
+        await branchCashRepository.validateSufficientRunningDenominations(
+          branchId,
+          companyId,
+          cleanDenoms,
+          { session }
+        );
+        // Post straight to dedicated Branch Cash (BCASH-*) ledger account with DIRECT status!
+        creditAccountId = branchCash.ledgerAccountId;
+        settlementStatus = CASH_SETTLEMENT_STATUS.DIRECT;
+      } else {
+        const active = await assertActiveTodaySession({
+          branchId,
+          companyId,
+          operationLabel: "pay cash expense",
+          session,
+          requireShift: true,
+          requireBusinessDay: true,
+        });
+        shift = active.shift;
+        businessDay = active.businessDay;
+
+        await branchCashRepository.validateSufficientRunningDenominations(
+          branchId,
+          companyId,
+          cleanDenoms,
+          { session }
+        );
+        const counterCashAccount = await getCounterCashClearingAccount(
+          workspaceId,
+          companyId,
+          userId,
+          session
+        );
+        creditAccountId = counterCashAccount._id;
+        settlementStatus = CASH_SETTLEMENT_STATUS.PENDING_DAY_CLOSE;
+      }
     } else {
       await branchCashRepository.validateSufficientFrozenDenominations(
         branchId,
@@ -275,6 +372,9 @@ export const preparePaymentSource = async ({
     return {
       sourceType: EXPENSE_PAYMENT_SOURCE_TYPE.CASH_COUNTER,
       cashPartition: partition,
+      directCashPosting: Boolean(
+        directCashPosting || partition === EXPENSE_CASH_PARTITION.FROZEN
+      ),
       paymentMode: EXPENSE_PAYMENT_MODE.CASH,
       payAmount,
       branchId,
@@ -312,11 +412,28 @@ export const preparePaymentSource = async ({
     throw new ApiError(400, "Selected bank account has no linked ledger account.");
   }
 
+  const availableBalance = await getBankAccountAvailableBalance({
+    workspaceId,
+    companyId,
+    bankAccount,
+    session,
+  });
+  if (payAmount > availableBalance + 0.005) {
+    const bankLabel = bankAccount.bankMasterId?.name || bankAccount.accountName || "Bank Account";
+    throw new ApiError(
+      400,
+      `Insufficient balance in ${bankLabel} (${maskAccountNumber(bankAccount.accountNumber)}). Available: ₹${availableBalance.toFixed(
+        2
+      )}, Requested: ₹${payAmount.toFixed(2)}.`
+    );
+  }
+
   return {
     sourceType: EXPENSE_PAYMENT_SOURCE_TYPE.BANK_ACCOUNT,
     cashPartition: null,
     paymentMode: paymentInput.paymentMode || EXPENSE_PAYMENT_MODE.BANK_TRANSFER,
     payAmount,
+    availableBalance,
     branchId: paymentInput.branchId || fallbackBranchId || null,
     branchCash: null,
     denominations: [],
@@ -372,7 +489,10 @@ export const recordPaymentTreasuryEntry = async ({
         partition: prepared.cashPartition,
         sourceType, // CASH_SOURCE_TYPE.EXPENSE or CASH_SOURCE_TYPE.EXPENSE_PAYMENT
         sourceId: expense._id,
-        postDirectlyToBranchCash: prepared.cashPartition === EXPENSE_CASH_PARTITION.FROZEN,
+        postDirectlyToBranchCash: Boolean(
+          prepared.directCashPosting ||
+            prepared.cashPartition === EXPENSE_CASH_PARTITION.FROZEN
+        ),
         preLoadedBranchCash: prepared.branchCash,
         existingJournalVoucherId: journalVoucher._id,
         shiftId: prepared.shiftId,
@@ -471,12 +591,13 @@ export const evaluateCancellationEligibility = async (expense, { session = null 
       }
 
       if (p.cashPartition === EXPENSE_CASH_PARTITION.RUNNING) {
+        const isDirectCash = ct?.settlementStatus === CASH_SETTLEMENT_STATUS.DIRECT;
         const bdId = ct?.businessDayId || p.businessDayId;
         if (bdId) {
           let bdQ = BusinessDay.findById(bdId).select("status");
           if (session) bdQ = bdQ.session(session);
           const bd = await bdQ.lean();
-          if (bd && bd.status !== "open") {
+          if (bd && (isDirectCash ? bd.status === "closing" : bd.status !== "open")) {
             return {
               canCancel: false,
               blockCode:
@@ -495,7 +616,7 @@ export const evaluateCancellationEligibility = async (expense, { session = null 
           let shQ = Shift.findById(shId).select("status");
           if (session) shQ = shQ.session(session);
           const sh = await shQ.lean();
-          if (sh && sh.status !== "open") {
+          if (sh && (isDirectCash ? sh.status === "closing" : sh.status !== "open")) {
             return {
               canCancel: false,
               blockCode:
@@ -514,13 +635,177 @@ export const evaluateCancellationEligibility = async (expense, { session = null 
   return { canCancel: true, blockCode: null, blockReason: null };
 };
 
+export const resolveStaffAdvanceAccount = async (
+  workspaceId,
+  companyId,
+  userId,
+  session = null
+) => {
+  return findOrCreateSystemAccount(
+    workspaceId,
+    companyId,
+    userId,
+    "STAFF-SALARY-ADVANCE",
+    "Staff Salary Advances",
+    "ASSET",
+    "EXPENSE",
+    "CURRENT_ASSETS",
+    "Current Assets",
+    session
+  );
+};
+
+/**
+ * Validates and prepares single (CASH or BANK) or dual (SPLIT: Cash + Bank) salary payment sources.
+ */
+export const prepareSalaryPayments = async ({
+  workspaceId,
+  companyId,
+  userId,
+  netPayable,
+  paymentSplitMode = "CASH",
+  cashPayment = null,
+  bankPayment = null,
+  fallbackBranchId = null,
+  isBusinessLevel = false,
+  session = null,
+}) => {
+  const target = round2(netPayable);
+  if (target <= 0) {
+    return {
+      preparedCash: null,
+      preparedBank: null,
+      preparedList: [],
+      cashAmount: 0,
+      bankAmount: 0,
+    };
+  }
+
+  if (paymentSplitMode === "CASH") {
+    if (!cashPayment) {
+      throw new ApiError(400, "Cash Counter payment details are required for Cash payout.");
+    }
+    const preparedCash = await preparePaymentSource({
+      workspaceId,
+      companyId,
+      userId,
+      paymentInput: {
+        ...cashPayment,
+        sourceType: EXPENSE_PAYMENT_SOURCE_TYPE.CASH_COUNTER,
+        paymentMode: EXPENSE_PAYMENT_MODE.CASH,
+        amount: target,
+      },
+      fallbackBranchId,
+      isBusinessLevel,
+      directCashPosting: true,
+      session,
+    });
+    return {
+      preparedCash,
+      preparedBank: null,
+      preparedList: [preparedCash],
+      cashAmount: preparedCash.payAmount,
+      bankAmount: 0,
+    };
+  }
+
+  if (paymentSplitMode === "BANK") {
+    if (!bankPayment) {
+      throw new ApiError(400, "Bank Account payment details are required for Bank payout.");
+    }
+    const preparedBank = await preparePaymentSource({
+      workspaceId,
+      companyId,
+      userId,
+      paymentInput: {
+        ...bankPayment,
+        sourceType: EXPENSE_PAYMENT_SOURCE_TYPE.BANK_ACCOUNT,
+        amount: target,
+      },
+      fallbackBranchId,
+      isBusinessLevel,
+      session,
+    });
+    return {
+      preparedCash: null,
+      preparedBank,
+      preparedList: [preparedBank],
+      cashAmount: 0,
+      bankAmount: preparedBank.payAmount,
+    };
+  }
+
+  if (paymentSplitMode === "SPLIT") {
+    const cashAmt = round2(cashPayment?.amount || 0);
+    const bankAmt = round2(bankPayment?.amount || 0);
+
+    if (cashAmt <= 0 || bankAmt <= 0) {
+      throw new ApiError(
+        400,
+        "Split payment requires both Cash Counter and Bank Account amounts greater than zero."
+      );
+    }
+    if (Math.abs(round2(cashAmt + bankAmt) - target) > 0.01) {
+      throw new ApiError(
+        400,
+        `Cash (₹${cashAmt.toFixed(2)}) + Bank (₹${bankAmt.toFixed(
+          2
+        )}) must equal Net Payable (₹${target.toFixed(2)}).`
+      );
+    }
+
+    const preparedCash = await preparePaymentSource({
+      workspaceId,
+      companyId,
+      userId,
+      paymentInput: {
+        ...cashPayment,
+        sourceType: EXPENSE_PAYMENT_SOURCE_TYPE.CASH_COUNTER,
+        paymentMode: EXPENSE_PAYMENT_MODE.CASH,
+        amount: cashAmt,
+      },
+      fallbackBranchId,
+      isBusinessLevel,
+      directCashPosting: true,
+      session,
+    });
+
+    const preparedBank = await preparePaymentSource({
+      workspaceId,
+      companyId,
+      userId,
+      paymentInput: {
+        ...bankPayment,
+        sourceType: EXPENSE_PAYMENT_SOURCE_TYPE.BANK_ACCOUNT,
+        amount: bankAmt,
+      },
+      fallbackBranchId,
+      isBusinessLevel,
+      session,
+    });
+
+    return {
+      preparedCash,
+      preparedBank,
+      preparedList: [preparedCash, preparedBank],
+      cashAmount: preparedCash.payAmount,
+      bankAmount: preparedBank.payAmount,
+    };
+  }
+
+  throw new ApiError(400, "Invalid salary payment mode. Use CASH, BANK, or SPLIT.");
+};
+
 export default {
   round2,
   computeExpenseAmounts,
   resolveExpensePayableAccount,
+  resolveStaffAdvanceAccount,
   resolveInputGstAccount,
   resolveRoundingAccount,
+  getBankAccountAvailableBalance,
   preparePaymentSource,
+  prepareSalaryPayments,
   recordPaymentTreasuryEntry,
   evaluateCancellationEligibility,
   CASH_SOURCE_TYPE,

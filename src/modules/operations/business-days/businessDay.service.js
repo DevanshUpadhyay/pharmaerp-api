@@ -966,6 +966,8 @@ export const closeBusinessDay = async (businessDayId, userId, payload = {}) => {
   let cashExpenseCount = 0;
   let cashPurchaseTotal = 0;
   let cashPurchaseCount = 0;
+  let cashTransferInTotal = 0;
+  let cashTransferInCount = 0;
   let otherCashInTotal = 0;
   let otherCashOutTotal = 0;
   let totalShiftCashDiff = 0;
@@ -1001,6 +1003,8 @@ export const closeBusinessDay = async (businessDayId, userId, payload = {}) => {
       cashExpenseCount += Number(s.cashExpenseCount || 0);
       cashPurchaseTotal += Number(s.cashPurchaseTotal || 0);
       cashPurchaseCount += Number(s.cashPurchaseCount || 0);
+      cashTransferInTotal += Number(s.cashTransferInTotal || 0);
+      cashTransferInCount += Number(s.cashTransferInCount || 0);
       otherCashInTotal += Number(s.otherCashInTotal || 0);
       otherCashOutTotal += Number(s.otherCashOutTotal || 0);
       totalShiftCashDiff += Number(s.cashDifferenceAmount || 0);
@@ -1016,6 +1020,7 @@ export const closeBusinessDay = async (businessDayId, userId, payload = {}) => {
         returnCash:    s.returnCashTotal || 0,
         cashExpenses:  s.cashExpenseTotal || 0,
         cashPurchases: s.cashPurchaseTotal || 0,
+        cashTransferIn: s.cashTransferInTotal || 0,
         deposits:      shiftDeposits,
         withdrawals:   shiftWithdrawalsRunning,
         frozenAtClose: s.frozenAtClose || 0,
@@ -1067,6 +1072,8 @@ export const closeBusinessDay = async (businessDayId, userId, payload = {}) => {
   businessDay.cashExpenseCount = cashExpenseCount;
   businessDay.cashPurchaseTotal = Math.round(cashPurchaseTotal * 100) / 100;
   businessDay.cashPurchaseCount = cashPurchaseCount;
+  businessDay.cashTransferInTotal = Math.round(cashTransferInTotal * 100) / 100;
+  businessDay.cashTransferInCount = cashTransferInCount;
   businessDay.otherCashInTotal = Math.round(otherCashInTotal * 100) / 100;
   businessDay.otherCashOutTotal = Math.round(otherCashOutTotal * 100) / 100;
   businessDay.cashByShift = cashByShift;

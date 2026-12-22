@@ -9,6 +9,7 @@ import fundTransferModule from "./fund-transfers/fundTransfer.module.js";
 import paymentQrModule from "./payment-qr/paymentQr.module.js";
 import chequeModule from "./cheque-management/cheque.module.js";
 import bankDepositSlipModule from "./bank-deposit-slips/bankDepositSlip.module.js";
+import cashTransferSlipModule from "./cash-transfer-slips/cashTransferSlip.module.js";
 
 const router = Router();
 
@@ -22,5 +23,6 @@ router.use(fundTransferModule.path, fundTransferModule.router);
 router.use(paymentQrModule.path, paymentQrModule.router);
 router.use(chequeModule.path, chequeModule.router);
 router.use(bankDepositSlipModule.path, bankDepositSlipModule.router);
+router.use(cashTransferSlipModule.path, cashTransferSlipModule.router);
 
 export default router;

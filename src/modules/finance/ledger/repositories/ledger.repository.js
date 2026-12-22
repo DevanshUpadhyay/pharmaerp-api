@@ -174,7 +174,9 @@ const getLedgerEntries = async (
     const accountFilter = {
       isDeleted: false,
       accountCategory: "CASH",
-      accountCode: { $nin: ["SYS-COUNTER-CASH", "SYS-CASH-IN-TRANSIT"] },
+      accountCode: {
+        $nin: ["SYS-COUNTER-CASH", "SYS-CASH-IN-TRANSIT", "SYS-BRANCH-CASH-TRANSIT"],
+      },
     };
     if (query.companyId) {
       accountFilter.companyId = query.companyId;
@@ -224,8 +226,9 @@ const getLedgerEntries = async (
 
   if (options.all === true) {
     const entries = await Ledger.find(query)
-      .populate("accountId", "accountName accountCode accountNature accountCategory")
-      .populate("voucherId", "voucherType referenceNumber narration status")
+      .populate("accountId", "accountName accountCode accountNature accountCategory accountGroupId")
+      .populate("voucherId", "voucherType referenceNumber narration status totalDebit totalCredit postedAt cancelledAt")
+      .populate("companyId", "name code")
       .sort(sort)
       .session(options.session || null);
     const aggAll = Ledger.aggregate([
@@ -265,8 +268,9 @@ const getLedgerEntries = async (
   let aggregate;
   if (options.session) {
     entries = await Ledger.find(query)
-      .populate("accountId", "accountName accountCode accountNature accountCategory")
-      .populate("voucherId", "voucherType referenceNumber narration status")
+      .populate("accountId", "accountName accountCode accountNature accountCategory accountGroupId")
+      .populate("voucherId", "voucherType referenceNumber narration status totalDebit totalCredit postedAt cancelledAt")
+      .populate("companyId", "name code")
       .sort(sort)
       .skip(skip)
       .limit(limit)
@@ -282,8 +286,9 @@ const getLedgerEntries = async (
   } else {
     [entries, total, aggregate] = await Promise.all([
       Ledger.find(query)
-        .populate("accountId", "accountName accountCode accountNature accountCategory")
-        .populate("voucherId", "voucherType referenceNumber narration status")
+        .populate("accountId", "accountName accountCode accountNature accountCategory accountGroupId")
+        .populate("voucherId", "voucherType referenceNumber narration status totalDebit totalCredit postedAt cancelledAt")
+        .populate("companyId", "name code")
         .sort(sort)
         .skip(skip)
         .limit(limit)

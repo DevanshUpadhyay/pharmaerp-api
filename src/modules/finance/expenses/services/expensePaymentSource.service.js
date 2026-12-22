@@ -140,6 +140,9 @@ const getPaymentSources = async (
       blockReason = "Shift closing is currently in progress. Pay via Bank Account instead.";
     }
 
+    const isClosingInProgress =
+      activeDay?.status === "closing" || activeShift?.status === "closing";
+
     const runningTotal = cashBalance ? sumDenominations(cashBalance.runningDenominations) : 0;
     const frozenTotal = cashBalance ? sumDenominations(cashBalance.frozenDenominations) : 0;
 
@@ -167,7 +170,9 @@ const getPaymentSources = async (
         shiftNo: activeShift?.shiftNo || null,
         shiftName: activeShift?.shiftName || null,
         shiftStatus: activeShift?.status || "closed",
+        isClosingInProgress,
         canPayFromRunningCash: !blockCode,
+        canPayDirectRunningCash: Boolean(branchCash) && !isClosingInProgress,
         blockCode,
         blockReason,
       },

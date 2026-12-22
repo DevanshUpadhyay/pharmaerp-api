@@ -19,10 +19,16 @@ const findBalanceByAccountId = async (accountId, companyId, workspaceId, options
     workspaceId,
   })
     .session(options.session || null)
-    .populate(
-      "accountId",
-      "accountName accountCode accountNature accountCategory openingBalance openingBalanceType description isSystem isCustomer isSupplier"
-    );
+    .populate("companyId", "name code")
+    .populate({
+      path: "accountId",
+      select:
+        "accountName accountCode accountNature accountCategory accountGroupId openingBalance openingBalanceType isSystemAccount status createdBy createdAt updatedAt",
+      populate: [
+        { path: "accountGroupId", select: "groupName groupCode nature" },
+        { path: "createdBy", select: "name email" },
+      ],
+    });
 };
 
 const upsertBalance = async (
@@ -80,6 +86,7 @@ const upsertBalance = async (
     {
       upsert: true,
       new: true,
+      updatePipeline: true,
       session,
     }
   );
@@ -153,6 +160,7 @@ const accumulateBalance = async (
     {
       upsert: true,
       new: true,
+      updatePipeline: true,
       session,
     }
   );

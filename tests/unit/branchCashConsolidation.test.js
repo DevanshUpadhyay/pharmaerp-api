@@ -620,7 +620,7 @@ describe("Task 6: Business Day Close Consolidation & Ledger Branch Filter Exempt
     expect(accountFindSpy).toHaveBeenCalledWith(
       expect.objectContaining({
         accountCategory: "CASH",
-        accountCode: { $nin: ["SYS-COUNTER-CASH", "SYS-CASH-IN-TRANSIT"] },
+        accountCode: { $nin: ["SYS-COUNTER-CASH", "SYS-CASH-IN-TRANSIT", "SYS-BRANCH-CASH-TRANSIT"] },
       })
     );
     expect(excluded).toEqual([foreignBranchAccId]);
