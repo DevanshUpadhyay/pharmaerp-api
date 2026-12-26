@@ -211,6 +211,11 @@ const expenseSchema = new mongoose.Schema(
         enum: ["CASH", "BANK", "SPLIT", null],
         default: null,
       },
+      settlementMode: {
+        type: String,
+        enum: ["FULL", "PARTIAL", "UNPAID", null],
+        default: null,
+      },
       cashAmount: { type: Number, default: 0 },
       bankAmount: { type: Number, default: 0 },
       employeeBankSnapshot: {

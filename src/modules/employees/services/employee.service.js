@@ -1,10 +1,22 @@
+import mongoose from "mongoose";
 import ApiError from "../../../utils/ApiError.js";
 import sequenceCounterService from "../../finance/shared/sequenceCounter.service.js";
 import branchRepository from "../../organization/branches/repositories/branch.repository.js";
 import WorkspaceMember from "../../organization/workspaces/models/workspaceMember.model.js";
 import User from "../../core/users/models/user.model.js";
 import MemberAccess from "../../core/access-control/models/memberAccess.model.js";
+import Account from "../../finance/chart-of-accounts/models/account.model.js";
+import accountRepository from "../../finance/chart-of-accounts/repositories/account.repository.js";
+import Ledger from "../../finance/ledger/models/ledger.model.js";
+import ledgerService from "../../finance/ledger/services/ledger.service.js";
+import JournalVoucher from "../../finance/journal-vouchers/models/journalVoucher.model.js";
+import JournalLine from "../../finance/journal-vouchers/models/journalLine.model.js";
+import journalCancellationService from "../../finance/journal-vouchers/services/journalCancellation.service.js";
+import openingBalanceService from "../../finance/opening-balances/services/openingBalance.service.js";
+import accountBalanceService from "../../finance/account-balances/services/accountBalance.service.js";
+import Employee from "../models/employee.model.js";
 import employeeRepository from "../repositories/employee.repository.js";
+import employeeLedgerService from "./employeeLedger.service.js";
 import {
   EMPLOYEE_CODE_PREFIX,
   EMPLOYEE_DESIGNATION,
@@ -13,6 +25,8 @@ import {
   SALARY_CYCLE,
   SALARY_PAYMENT_PREFERENCE,
 } from "../constants/employee.constant.js";
+
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
 const toNullableString = (value) => {
   if (value === undefined || value === null) return null;
@@ -200,58 +214,115 @@ const createEmployee = async (workspaceId, companyId, userId, payload, ctx = {})
     { padLength: 5 }
   );
 
+  const openingBalance = round2(payload.openingBalance || 0);
+  const openingBalanceType = String(payload.openingBalanceType || "dr").toLowerCase();
   const salaryConfigInput = payload.salaryConfig || {};
-  const created = await employeeRepository.createEmployee({
-    workspaceId,
-    companyId: resolvedCompanyId,
-    branchId: resolvedBranchId,
-    employeeCode,
-    hasErpAccess: erpLink.hasErpAccess,
-    userId: erpLink.userId,
-    workspaceMemberId: erpLink.workspaceMemberId,
 
-    fullName: toCleanString(payload.fullName),
-    gender: toNullableString(payload.gender),
-    dateOfBirth: payload.dateOfBirth || null,
-    phone: toNullableString(payload.phone) || toNullableString(erpLink.linkedUser?.phone) || null,
-    alternatePhone: toNullableString(payload.alternatePhone),
-    email:
-      toNullableString(payload.email)?.toLowerCase() ||
-      toNullableString(erpLink.linkedUser?.email)?.toLowerCase() ||
-      null,
+  const session = await mongoose.startSession();
+  session.startTransaction();
 
-    address: {
-      addressLine1: toCleanString(payload.address?.addressLine1),
-      addressLine2: toCleanString(payload.address?.addressLine2),
-      city: toCleanString(payload.address?.city),
-      state: toCleanString(payload.address?.state),
-      pincode: toCleanString(payload.address?.pincode),
-    },
+  let created;
+  try {
+    created = await employeeRepository.createEmployee(
+      {
+        workspaceId,
+        companyId: resolvedCompanyId,
+        branchId: resolvedBranchId,
+        employeeCode,
+        hasErpAccess: erpLink.hasErpAccess,
+        userId: erpLink.userId,
+        workspaceMemberId: erpLink.workspaceMemberId,
 
-    designation: toNullableString(payload.designation)?.toLowerCase() || EMPLOYEE_DESIGNATION.HELPER,
-    employmentType: payload.employmentType || "full_time",
+        fullName: toCleanString(payload.fullName),
+        gender: toNullableString(payload.gender),
+        dateOfBirth: payload.dateOfBirth || null,
+        phone: toNullableString(payload.phone) || toNullableString(erpLink.linkedUser?.phone) || null,
+        alternatePhone: toNullableString(payload.alternatePhone),
+        email:
+          toNullableString(payload.email)?.toLowerCase() ||
+          toNullableString(erpLink.linkedUser?.email)?.toLowerCase() ||
+          null,
 
-    panNumber: toNullableString(payload.panNumber)?.toUpperCase() || null,
-    aadhaarLast4: toNullableString(payload.aadhaarLast4),
-    salaryConfig: {
-      salaryCycle: salaryConfigInput.salaryCycle || SALARY_CYCLE.MONTHLY,
-      baseSalary: Number(salaryConfigInput.baseSalary) || 0,
-      defaultPaymentPreference:
-        salaryConfigInput.defaultPaymentPreference || SALARY_PAYMENT_PREFERENCE.CASH,
-      upiId: toCleanString(salaryConfigInput.upiId),
-      bankDetails: sanitizeBankDetails(salaryConfigInput.bankDetails, {}, true),
-    },
+        address: {
+          addressLine1: toCleanString(payload.address?.addressLine1),
+          addressLine2: toCleanString(payload.address?.addressLine2),
+          city: toCleanString(payload.address?.city),
+          state: toCleanString(payload.address?.state),
+          pincode: toCleanString(payload.address?.pincode),
+        },
 
-    notes: toCleanString(payload.notes),
-    status: payload.status || EMPLOYEE_STATUS.ACTIVE,
-    createdBy: userId,
-    updatedBy: userId,
-  });
+        designation: toNullableString(payload.designation)?.toLowerCase() || EMPLOYEE_DESIGNATION.HELPER,
+        employmentType: payload.employmentType || "full_time",
+
+        panNumber: toNullableString(payload.panNumber)?.toUpperCase() || null,
+        aadhaarLast4: toNullableString(payload.aadhaarLast4),
+        openingBalance,
+        openingBalanceType,
+        salaryConfig: {
+          salaryCycle: salaryConfigInput.salaryCycle || SALARY_CYCLE.MONTHLY,
+          baseSalary: Number(salaryConfigInput.baseSalary) || 0,
+          defaultPaymentPreference:
+            salaryConfigInput.defaultPaymentPreference || SALARY_PAYMENT_PREFERENCE.CASH,
+          upiId: toCleanString(salaryConfigInput.upiId),
+          bankDetails: sanitizeBankDetails(salaryConfigInput.bankDetails, {}, true),
+        },
+
+        notes: toCleanString(payload.notes),
+        status: payload.status || EMPLOYEE_STATUS.ACTIVE,
+        createdBy: userId,
+        updatedBy: userId,
+      },
+      { session }
+    );
+
+    const ledgerAccount = await employeeLedgerService.ensureEmployeeLedgerAccount(
+      created,
+      workspaceId,
+      resolvedCompanyId,
+      userId,
+      session
+    );
+
+    if (openingBalance > 0 && ledgerAccount?._id) {
+      await openingBalanceService.postOpeningBalanceJournal(
+        workspaceId,
+        resolvedCompanyId,
+        userId,
+        ledgerAccount._id,
+        openingBalance,
+        openingBalanceType,
+        { session }
+      );
+      await employeeLedgerService.syncEmployeeAdvanceBalanceFromLedger(created, {
+        session,
+      });
+    }
+
+    await session.commitTransaction();
+    session.endSession();
+  } catch (err) {
+    await session.abortTransaction();
+    session.endSession();
+    throw err;
+  }
 
   const populated = await employeeRepository.findById(created._id, workspaceId, resolvedCompanyId);
-  return sanitizeEmployeeForResponse(populated, {
+  const standing = await employeeLedgerService.computeEmployeeLedgerStanding(populated);
+  const safeEmployee = sanitizeEmployeeForResponse(populated, {
     canViewSensitivePayout: ctx.canViewSensitivePayout !== false,
   });
+
+  return {
+    ...safeEmployee,
+    ledgerStanding: standing,
+    totalDebit: standing.totalDebit,
+    totalCredit: standing.totalCredit,
+    outstandingAmount: standing.outstandingAmount,
+    balanceType: standing.balanceType,
+    payableBalance: standing.payableBalance,
+    advanceBalance: standing.advanceBalance,
+    hasLedgerActivity: false,
+  };
 };
 
 const listEmployees = async (workspaceId, companyId, query = {}, ctx = {}) => {
@@ -305,12 +376,30 @@ const getEmployeeById = async (employeeId, workspaceId, companyId, ctx = {}) => 
   );
 
   const salaryStats = await employeeRepository.getEmployeeSalaryStats(workspaceId, employee._id);
+  const standing = await employeeLedgerService.computeEmployeeLedgerStanding(employee);
+  const ledgerAccId = employee.ledgerAccountId?._id || employee.ledgerAccountId || null;
+  const hasLedgerActivity = ledgerAccId
+    ? Boolean(
+        await Ledger.exists({
+          accountId: ledgerAccId,
+          voucherNumber: { $not: /^OB-/ },
+        })
+      )
+    : false;
   const safeEmployee = sanitizeEmployeeForResponse(employee, {
     canViewSensitivePayout: ctx.canViewSensitivePayout !== false,
   });
 
   return {
     ...safeEmployee,
+    ledgerStanding: standing,
+    totalDebit: standing.totalDebit,
+    totalCredit: standing.totalCredit,
+    outstandingAmount: standing.outstandingAmount,
+    balanceType: standing.balanceType,
+    payableBalance: standing.payableBalance,
+    advanceBalance: standing.advanceBalance,
+    hasLedgerActivity,
     salaryStats,
   };
 };
@@ -328,6 +417,9 @@ const updateEmployee = async (employeeId, workspaceId, companyId, userId, payloa
     employee.branchId,
     "Store-level users cannot edit employees of another branch"
   );
+
+  const prevName = employee.fullName;
+  const prevStatus = employee.status;
 
   if (payload.branchId && String(payload.branchId) !== String(employee.branchId)) {
     assertStoreBranchPermission(
@@ -431,8 +523,112 @@ const updateEmployee = async (employeeId, workspaceId, companyId, userId, payloa
     };
   }
 
+  const hasOpeningBalanceUpdate =
+    payload.openingBalance !== undefined || payload.openingBalanceType !== undefined;
+
+  if (hasOpeningBalanceUpdate) {
+    const prevOB = round2(employee.openingBalance || 0);
+    const prevOBType = String(employee.openingBalanceType || "cr").toLowerCase();
+    const nextOB = round2(
+      payload.openingBalance !== undefined ? payload.openingBalance : prevOB
+    );
+    const nextOBType = String(
+      payload.openingBalanceType !== undefined ? payload.openingBalanceType : prevOBType
+    ).toLowerCase();
+
+    const openingChanged =
+      nextOB !== prevOB || (nextOB > 0 && nextOBType !== prevOBType);
+
+    if (openingChanged) {
+      const existingLedgerId = employee.ledgerAccountId?._id || employee.ledgerAccountId;
+      const hasNonObActivity = existingLedgerId
+        ? Boolean(
+            await Ledger.exists({
+              accountId: existingLedgerId,
+              voucherNumber: { $not: /^OB-/ },
+            })
+          )
+        : false;
+
+      if (hasNonObActivity) {
+        throw new ApiError(
+          409,
+          "Cannot modify opening balance after salary or advance ledger entries have been posted. Use a journal voucher or adjustment instead."
+        );
+      }
+
+      const resolvedCompanyId = employee.companyId?._id || employee.companyId;
+      const ledgerAccount = await employeeLedgerService.ensureEmployeeLedgerAccount(
+        employee,
+        workspaceId,
+        resolvedCompanyId,
+        userId
+      );
+
+      if (ledgerAccount?._id) {
+        const lineVoucherIds = await JournalLine.find({
+          accountId: ledgerAccount._id,
+        }).distinct("voucherId");
+
+        if (lineVoucherIds?.length > 0) {
+          const activeObVouchers = await JournalVoucher.find({
+            _id: { $in: lineVoucherIds },
+            voucherType: "OPENING_BALANCE",
+            status: "POSTED",
+            isDeleted: false,
+          }).select("_id");
+
+          for (const obVoucher of activeObVouchers) {
+            await journalCancellationService.cancelJournalVoucher(
+              obVoucher._id,
+              resolvedCompanyId,
+              workspaceId,
+              userId,
+              { reason: "Employee opening balance updated" }
+            );
+          }
+        }
+
+        await Account.findByIdAndUpdate(ledgerAccount._id, {
+          openingBalance: nextOB,
+          openingBalanceType: nextOBType,
+        });
+
+        if (nextOB > 0) {
+          await openingBalanceService.postOpeningBalanceJournal(
+            workspaceId,
+            resolvedCompanyId,
+            userId,
+            ledgerAccount._id,
+            nextOB,
+            nextOBType
+          );
+        }
+
+        await accountBalanceService.recalculateBalance(
+          ledgerAccount._id,
+          resolvedCompanyId,
+          workspaceId
+        );
+        await employeeLedgerService.syncEmployeeAdvanceBalanceFromLedger(employee, {
+          persist: false,
+        });
+      }
+
+      employee.openingBalance = nextOB;
+      employee.openingBalanceType = nextOBType;
+    }
+  }
+
   employee.updatedBy = userId;
   await employeeRepository.saveEmployee(employee);
+
+  if (employee.ledgerAccountId && employee.fullName !== prevName) {
+    const accId = employee.ledgerAccountId?._id || employee.ledgerAccountId;
+    await Account.findByIdAndUpdate(accId, {
+      accountName: employeeLedgerService.buildEmployeeAccountName(employee),
+    });
+  }
 
   return getEmployeeById(employee._id, workspaceId, employee.companyId, ctx);
 };
@@ -478,12 +674,32 @@ const deleteEmployee = async (employeeId, workspaceId, companyId, userId, ctx = 
     throw new ApiError(404, "Employee not found");
   }
 
-  if (Number(employee.advanceBalance || 0) > 0.01) {
+  const standing = employee.ledgerAccountId
+    ? await employeeLedgerService.computeEmployeeLedgerStanding(employee)
+    : {
+        advanceBalance: Number(employee.advanceBalance || 0),
+        payableBalance: 0,
+      };
+  const unrecoveredAdvance = Math.max(
+    Number(employee.advanceBalance || 0),
+    Number(standing.advanceBalance || 0)
+  );
+
+  if (unrecoveredAdvance > 0.01) {
     throw new ApiError(
       409,
-      `Cannot delete ${employee.fullName} because they still hold an unrecovered salary advance of ₹${Number(
-        employee.advanceBalance
-      ).toFixed(2)}. Please settle/recover the advance or mark them inactive/resigned.`
+      `Cannot delete ${employee.fullName} because they still hold an unrecovered salary advance of ₹${unrecoveredAdvance.toFixed(
+        2
+      )}. Please settle/recover the advance or mark them inactive/resigned.`
+    );
+  }
+
+  if (Number(standing.payableBalance || 0) > 0.01) {
+    throw new ApiError(
+      409,
+      `Cannot delete ${employee.fullName} because they have an outstanding payable balance of ₹${Number(
+        standing.payableBalance
+      ).toFixed(2)}. Please settle the balance first or mark them inactive/resigned.`
     );
   }
 
@@ -503,6 +719,17 @@ const deleteEmployee = async (employeeId, workspaceId, companyId, userId, ctx = 
   employee.deletedBy = userId;
   employee.updatedBy = userId;
   await employeeRepository.saveEmployee(employee);
+
+  if (employee.ledgerAccountId) {
+    const accId = employee.ledgerAccountId?._id || employee.ledgerAccountId;
+    const resolvedCompanyId = employee.companyId?._id || employee.companyId;
+    const hasHistory = await Ledger.exists({ accountId: accId });
+    if (hasHistory) {
+      await Account.findByIdAndUpdate(accId, { status: "inactive" });
+    } else {
+      await accountRepository.deleteAccountById(accId, resolvedCompanyId, workspaceId, userId);
+    }
+  }
 
   return { _id: employee._id, employeeCode: employee.employeeCode };
 };
@@ -591,6 +818,169 @@ const getLinkableUsers = async (workspaceId, companyId, filters = {}, ctx = {}) 
   return candidates.sort((a, b) => a.fullName.localeCompare(b.fullName));
 };
 
+const getEmployeeLedger = async (employeeId, workspaceId, companyId, query = {}, ctx = {}) => {
+  const employee = await employeeRepository.findById(employeeId, workspaceId, companyId, {
+    raw: true,
+  });
+  if (!employee) {
+    throw new ApiError(404, "Employee not found");
+  }
+
+  const empBranchId = employee.branchId?._id || employee.branchId;
+  assertStoreBranchPermission(
+    ctx,
+    empBranchId,
+    "Store-level users cannot view ledger of employees from another branch"
+  );
+
+  const resolvedCompanyId = employee.companyId?._id || employee.companyId || companyId;
+  let ledgerAccount = null;
+
+  if (!employee.ledgerAccountId) {
+    ledgerAccount = await employeeLedgerService.ensureEmployeeLedgerAccount(
+      employee,
+      workspaceId,
+      resolvedCompanyId,
+      ctx.userId || null
+    );
+  } else {
+    const accId = employee.ledgerAccountId?._id || employee.ledgerAccountId;
+    ledgerAccount = await Account.findById(accId)
+      .select("accountCode accountName openingBalance openingBalanceType")
+      .lean();
+  }
+
+  const ledgerId = employee.ledgerAccountId?._id || employee.ledgerAccountId || ledgerAccount?._id;
+  if (!ledgerId) {
+    return {
+      entries: [],
+      total: 0,
+      page: Number(query.page) || 1,
+      limit: Number(query.limit) || 25,
+      meta: { totalDebit: 0, totalCredit: 0 },
+      standing: await employeeLedgerService.computeEmployeeLedgerStanding(employee),
+      employee: {
+        _id: employee._id,
+        employeeCode: employee.employeeCode,
+        fullName: employee.fullName,
+        designation: employee.designation,
+        openingBalance: employee.openingBalance || 0,
+        openingBalanceType: employee.openingBalanceType || "cr",
+        ledgerAccountId: null,
+        accountCode: null,
+        accountName: null,
+      },
+    };
+  }
+
+  const ledgerData = await ledgerService.getLedger(workspaceId, resolvedCompanyId, {
+    accountId: ledgerId,
+    ...query,
+  });
+  const standing = await employeeLedgerService.computeEmployeeLedgerStanding(employee);
+
+  return {
+    ...ledgerData,
+    standing,
+    employee: {
+      _id: employee._id,
+      employeeCode: employee.employeeCode,
+      fullName: employee.fullName,
+      designation: employee.designation,
+      phone: employee.phone,
+      openingBalance: employee.openingBalance || 0,
+      openingBalanceType: employee.openingBalanceType || "cr",
+      ledgerAccountId: ledgerId,
+      accountCode: ledgerAccount?.accountCode || employee.employeeCode,
+      accountName:
+        ledgerAccount?.accountName || employeeLedgerService.buildEmployeeAccountName(employee),
+    },
+  };
+};
+
+const getEmployeeOutstanding = async (employeeId, workspaceId, companyId, ctx = {}) => {
+  const employee = await employeeRepository.findById(employeeId, workspaceId, companyId, {
+    raw: true,
+  });
+  if (!employee) {
+    throw new ApiError(404, "Employee not found");
+  }
+
+  const empBranchId = employee.branchId?._id || employee.branchId;
+  assertStoreBranchPermission(
+    ctx,
+    empBranchId,
+    "Store-level users cannot view ledger of employees from another branch"
+  );
+
+  const resolvedCompanyId = employee.companyId?._id || employee.companyId || companyId;
+  if (!employee.ledgerAccountId) {
+    await employeeLedgerService.ensureEmployeeLedgerAccount(
+      employee,
+      workspaceId,
+      resolvedCompanyId,
+      ctx.userId || null
+    );
+  }
+
+  const standing = await employeeLedgerService.computeEmployeeLedgerStanding(employee);
+  return {
+    employeeId: employee._id,
+    employeeCode: employee.employeeCode,
+    fullName: employee.fullName,
+    ledgerAccountId: employee.ledgerAccountId?._id || employee.ledgerAccountId || null,
+    openingBalance: employee.openingBalance || 0,
+    openingBalanceType: employee.openingBalanceType || "cr",
+    ...standing,
+  };
+};
+
+const recalculateEmployeeLedger = async (
+  employeeId,
+  workspaceId,
+  companyId,
+  userId,
+  ctx = {}
+) => {
+  const employee = await employeeRepository.findById(employeeId, workspaceId, companyId, {
+    raw: true,
+  });
+  if (!employee) {
+    throw new ApiError(404, "Employee not found");
+  }
+
+  const empBranchId = employee.branchId?._id || employee.branchId;
+  assertStoreBranchPermission(
+    ctx,
+    empBranchId,
+    "Store-level users cannot recalculate ledger of employees from another branch"
+  );
+
+  const resolvedCompanyId = employee.companyId?._id || employee.companyId || companyId;
+  if (!employee.ledgerAccountId) {
+    await employeeLedgerService.ensureEmployeeLedgerAccount(
+      employee,
+      workspaceId,
+      resolvedCompanyId,
+      userId
+    );
+  }
+
+  const ledgerId = employee.ledgerAccountId?._id || employee.ledgerAccountId;
+  if (ledgerId) {
+    await accountBalanceService.recalculateBalance(ledgerId, resolvedCompanyId, workspaceId);
+  }
+  const standing = await employeeLedgerService.syncEmployeeAdvanceBalanceFromLedger(employee);
+
+  return {
+    employeeId: employee._id,
+    employeeCode: employee.employeeCode,
+    fullName: employee.fullName,
+    ledgerAccountId: ledgerId || null,
+    standing,
+  };
+};
+
 export default {
   createEmployee,
   listEmployees,
@@ -599,4 +989,7 @@ export default {
   updateEmployeeStatus,
   deleteEmployee,
   getLinkableUsers,
+  getEmployeeLedger,
+  getEmployeeOutstanding,
+  recalculateEmployeeLedger,
 };

@@ -36,6 +36,7 @@ const getRequestContext = (req) => {
     workLevel,
     isStoreLevel,
     isBusinessLevel,
+    userId: req.user?._id || null,
     branchId: normalizeId(rawBranchId),
     canViewSensitivePayout:
       isBusinessLevel ||
@@ -146,4 +147,48 @@ export const deleteEmployee = asyncHandler(async (req, res) => {
   return res
     .status(200)
     .json(new ApiResponse(200, "Employee deleted successfully", result));
+});
+
+export const getEmployeeLedger = asyncHandler(async (req, res) => {
+  const ctx = getRequestContext(req);
+  const result = await employeeService.getEmployeeLedger(
+    req.params.employeeId,
+    req.workspaceId,
+    req.companyId,
+    req.query,
+    ctx
+  );
+
+  return res
+    .status(200)
+    .json(new ApiResponse(200, "Employee ledger fetched successfully", result));
+});
+
+export const getEmployeeOutstanding = asyncHandler(async (req, res) => {
+  const ctx = getRequestContext(req);
+  const result = await employeeService.getEmployeeOutstanding(
+    req.params.employeeId,
+    req.workspaceId,
+    req.companyId,
+    ctx
+  );
+
+  return res
+    .status(200)
+    .json(new ApiResponse(200, "Employee outstanding balance fetched successfully", result));
+});
+
+export const recalculateEmployeeLedger = asyncHandler(async (req, res) => {
+  const ctx = getRequestContext(req);
+  const result = await employeeService.recalculateEmployeeLedger(
+    req.params.employeeId,
+    req.workspaceId,
+    req.companyId,
+    req.user._id,
+    ctx
+  );
+
+  return res
+    .status(200)
+    .json(new ApiResponse(200, "Employee ledger recalculated successfully", result));
 });

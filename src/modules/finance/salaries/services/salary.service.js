@@ -10,6 +10,7 @@ import expenseAccountingService, { round2 } from "../../expenses/services/expens
 import { maskAccountNumber } from "../../expenses/services/expensePaymentSource.service.js";
 import expenseRepository from "../../expenses/repositories/expense.repository.js";
 import expenseService from "../../expenses/services/expense.service.js";
+import employeeLedgerService from "../../../employees/services/employeeLedger.service.js";
 import journalVoucherService from "../../journal-vouchers/services/journalVoucher.service.js";
 import financialPeriodRepository from "../../financial-periods/repositories/financialPeriod.repository.js";
 import sequenceCounterService from "../../shared/sequenceCounter.service.js";
@@ -28,6 +29,7 @@ import {
   SALARY_DOC_PREFIX,
   SALARY_PAYMENT_NATURE,
   SALARY_PAYMENT_SPLIT_MODE,
+  SALARY_SETTLEMENT_MODE,
 } from "../constants/salary.constant.js";
 
 const buildActor = (user) => ({
@@ -100,15 +102,9 @@ const resolveSalaryExpenseCategoryAndAccount = async ({
     paymentNature === SALARY_PAYMENT_NATURE.ADVANCE ||
     paymentNature === "SALARY_ADVANCE"
   ) {
-    const advanceAccount = await expenseAccountingService.resolveStaffAdvanceAccount(
-      workspaceId,
-      companyId,
-      userId,
-      session
-    );
     return {
       category: salaryCategory,
-      account: advanceAccount,
+      account: null,
       categoryNameSnapshot: "Staff Salary Advance",
       categoryKind: EXPENSE_CATEGORY_KIND.SALARY,
     };
@@ -188,27 +184,7 @@ const recordSalary = async (workspaceId, user, payload, ctx = {}) => {
       payload.paymentNature === SALARY_PAYMENT_NATURE.ADVANCE
         ? SALARY_PAYMENT_NATURE.ADVANCE
         : SALARY_PAYMENT_NATURE.SALARY;
-    const payPeriodMonth = payload.payPeriodMonth;
-
-    if (paymentNature === SALARY_PAYMENT_NATURE.SALARY && !payload.allowDuplicateMonth) {
-      const existingSalary = await Expense.findOne({
-        companyId,
-        employeeId: employee._id,
-        isDeleted: false,
-        status: { $ne: EXPENSE_STATUS.CANCELLED },
-        "salaryMeta.paymentNature": { $in: [SALARY_PAYMENT_NATURE.SALARY, "MONTHLY_SALARY"] },
-        "salaryMeta.payPeriodMonth": payPeriodMonth,
-      })
-        .select("expenseNumber totalAmount paidAmount")
-        .session(session);
-
-      if (existingSalary) {
-        throw new ApiError(
-          409,
-          `Salary for ${employee.fullName} (${payPeriodMonth}) was already paid (${existingSalary.expenseNumber}). Confirm duplicate month override to pay an additional entry.`
-        );
-      }
-    }
+    const payPeriodMonth = String(payload.payPeriodMonth || "").trim();
 
     const { date: expenseDate, istDate } = expenseService.resolveExpenseDate(payload.expenseDate);
     const period = await financialPeriodRepository.assertPeriodOpen(
@@ -227,53 +203,107 @@ const recordSalary = async (workspaceId, user, payload, ctx = {}) => {
         session,
       });
 
-    const salaryAmount = round2(payload.salaryAmount ?? payload.basePay ?? 0);
-    if (!Number.isFinite(salaryAmount) || salaryAmount <= 0) {
+    const empAccount = await employeeLedgerService.ensureEmployeeLedgerAccount(
+      employee,
+      workspaceId,
+      companyId,
+      actor.id,
+      session
+    );
+    const empLedgerId = empAccount?._id || employee.ledgerAccountId;
+    if (!empLedgerId) {
+      throw new ApiError(500, "Unable to resolve employee personal ledger account.");
+    }
+
+    const currentStanding = await employeeLedgerService.computeEmployeeLedgerStanding(
+      employee,
+      { session }
+    );
+    const liveAdvanceBalance = Math.max(
+      Number(currentStanding?.advanceBalance || 0),
+      Number(employee.advanceBalance || 0)
+    );
+
+    let salaryAmount = round2(payload.salaryAmount ?? payload.basePay ?? 0);
+
+    if (paymentNature === SALARY_PAYMENT_NATURE.SALARY) {
+      const configuredBaseSalary = round2(employee.salaryConfig?.baseSalary || 0);
+      if (!Number.isFinite(configuredBaseSalary) || configuredBaseSalary <= 0) {
+        throw new ApiError(
+          400,
+          `${employee.fullName} does not have a base salary configured. Update Base Salary in Employee Profile before recording salary.`
+        );
+      }
+      if (
+        Number.isFinite(salaryAmount) &&
+        salaryAmount > 0 &&
+        Math.abs(salaryAmount - configuredBaseSalary) > 0.01
+      ) {
+        throw new ApiError(
+          400,
+          `Salary amount is fixed at ₹${configuredBaseSalary.toFixed(
+            2
+          )} from the employee profile and cannot be modified.`
+        );
+      }
+      salaryAmount = configuredBaseSalary;
+    } else if (!Number.isFinite(salaryAmount) || salaryAmount <= 0) {
       throw new ApiError(400, "Salary / Advance amount must be greater than zero.");
     }
 
-    const advanceRecoveredAmount =
-      paymentNature === SALARY_PAYMENT_NATURE.ADVANCE
-        ? 0
-        : round2(payload.advanceRecoveredAmount || 0);
+    const settlementMode = SALARY_SETTLEMENT_MODE.FULL;
+    let advanceRecoveredAmount = 0;
 
-    if (advanceRecoveredAmount > 0.005) {
-      if (advanceRecoveredAmount > Number(employee.advanceBalance || 0) + 0.01) {
-        throw new ApiError(
-          400,
-          `Advance adjustment (₹${advanceRecoveredAmount.toFixed(
-            2
-          )}) exceeds ${employee.fullName}'s pending advance (₹${Number(
-            employee.advanceBalance || 0
-          ).toFixed(2)}).`
-        );
+    if (paymentNature === SALARY_PAYMENT_NATURE.SALARY) {
+      const expectedAdvanceRecovery = round2(Math.min(liveAdvanceBalance, salaryAmount));
+      if (
+        payload.advanceRecoveredAmount !== undefined &&
+        payload.advanceRecoveredAmount !== null
+      ) {
+        const requestedAdvanceRecovery = round2(payload.advanceRecoveredAmount || 0);
+        if (Math.abs(requestedAdvanceRecovery - expectedAdvanceRecovery) > 0.01) {
+          throw new ApiError(
+            400,
+            expectedAdvanceRecovery > 0
+              ? `Pending staff advance (₹${expectedAdvanceRecovery.toFixed(
+                  2
+                )}) must be adjusted in full and cannot be modified.`
+              : `${employee.fullName} has no pending advance balance to deduct.`
+          );
+        }
       }
-      if (advanceRecoveredAmount > salaryAmount + 0.01) {
-        throw new ApiError(
-          400,
-          `Advance adjustment (₹${advanceRecoveredAmount.toFixed(
-            2
-          )}) cannot exceed salary amount (₹${salaryAmount.toFixed(2)}).`
-        );
-      }
+      advanceRecoveredAmount = expectedAdvanceRecovery;
     }
 
     const netPayable = round2(salaryAmount - advanceRecoveredAmount);
-    const paymentSplitMode =
-      payload.paymentSplitMode || SALARY_PAYMENT_SPLIT_MODE.CASH;
+    const paidNow = paymentNature === SALARY_PAYMENT_NATURE.ADVANCE ? salaryAmount : netPayable;
+    const dueAmount = 0;
+    const paymentStatus = EXPENSE_PAYMENT_STATUS.PAID;
 
-    const preparedPayments = await expenseAccountingService.prepareSalaryPayments({
-      workspaceId,
-      companyId,
-      userId: actor.id,
-      netPayable,
-      paymentSplitMode,
-      cashPayment: payload.cashPayment,
-      bankPayment: payload.bankPayment,
-      fallbackBranchId: branchId,
-      isBusinessLevel: !ctx.isStoreLevel,
-      session,
-    });
+    const paymentSplitMode =
+      paidNow > 0.005 ? payload.paymentSplitMode || SALARY_PAYMENT_SPLIT_MODE.CASH : null;
+
+    const preparedPayments =
+      paidNow > 0.005
+        ? await expenseAccountingService.prepareSalaryPayments({
+            workspaceId,
+            companyId,
+            userId: actor.id,
+            netPayable: paidNow,
+            paymentSplitMode,
+            cashPayment: payload.cashPayment,
+            bankPayment: payload.bankPayment,
+            fallbackBranchId: branchId,
+            isBusinessLevel: !ctx.isStoreLevel,
+            session,
+          })
+        : {
+            preparedCash: null,
+            preparedBank: null,
+            preparedList: [],
+            cashAmount: 0,
+            bankAmount: 0,
+          };
 
     const year = getISTParts(expenseDate).year;
     const expenseNumber = await sequenceCounterService.generateFormattedNumber(
@@ -285,36 +315,37 @@ const recordSalary = async (workspaceId, user, payload, ctx = {}) => {
 
     const natureLabel =
       paymentNature === SALARY_PAYMENT_NATURE.ADVANCE ? "Salary Advance" : "Salary";
-    const title = `${natureLabel} — ${employee.fullName} (${payPeriodMonth})`;
+    const periodLabel = payPeriodMonth || istDate;
+    const title = `${natureLabel} — ${employee.fullName} (${periodLabel})`;
 
     const lines = [];
     if (paymentNature === SALARY_PAYMENT_NATURE.ADVANCE) {
       lines.push({
-        accountId: String(account._id), // STAFF-SALARY-ADVANCE (Asset)
-        debit: netPayable,
+        accountId: String(empLedgerId),
+        debit: paidNow,
         credit: 0,
-        narration: `Staff salary advance — ${employee.fullName} (${employee.employeeCode})`,
+        narration: `Salary advance paid — ${employee.fullName} (${employee.employeeCode})`,
       });
     } else {
       lines.push({
-        accountId: String(account._id), // SALARY-EXPENSE
+        accountId: String(account._id),
         debit: salaryAmount,
         credit: 0,
         narration: title,
       });
+      lines.push({
+        accountId: String(empLedgerId),
+        debit: 0,
+        credit: salaryAmount,
+        narration: `Salary accrued — ${employee.fullName} (${payPeriodMonth})`,
+      });
 
-      if (advanceRecoveredAmount > 0.005) {
-        const advanceAssetAccount = await expenseAccountingService.resolveStaffAdvanceAccount(
-          workspaceId,
-          companyId,
-          actor.id,
-          session
-        );
+      if (paidNow > 0.005) {
         lines.push({
-          accountId: String(advanceAssetAccount._id),
-          debit: 0,
-          credit: advanceRecoveredAmount,
-          narration: `Recover staff salary advance — ${employee.fullName} (${payPeriodMonth})`,
+          accountId: String(empLedgerId),
+          debit: paidNow,
+          credit: 0,
+          narration: `Salary payout — ${employee.fullName} (${payPeriodMonth}) [${expenseNumber}]`,
         });
       }
     }
@@ -336,7 +367,7 @@ const recordSalary = async (workspaceId, user, payload, ctx = {}) => {
         accountId: String(prep.creditAccountId),
         debit: 0,
         credit: prep.payAmount,
-        narration: `${natureLabel} to ${employee.fullName} (${payPeriodMonth}) via ${channelText} (${prep.paymentMode})${refSuffix} — ${expenseNumber}`,
+        narration: `${natureLabel} to ${employee.fullName} (${periodLabel}) via ${channelText} (${prep.paymentMode})${refSuffix} — ${expenseNumber}`,
       });
     }
 
@@ -356,6 +387,17 @@ const recordSalary = async (workspaceId, user, payload, ctx = {}) => {
     );
 
     const employeeBankSnapshot = buildEmployeeBankSnapshot(employee);
+    const primaryExpenseAccId =
+      paymentNature === SALARY_PAYMENT_NATURE.ADVANCE ? empLedgerId : account._id;
+    const primaryExpenseAccCode =
+      paymentNature === SALARY_PAYMENT_NATURE.ADVANCE
+        ? empAccount?.accountCode || employee.employeeCode || ""
+        : account.accountCode;
+    const primaryExpenseAccName =
+      paymentNature === SALARY_PAYMENT_NATURE.ADVANCE
+        ? empAccount?.accountName || employeeLedgerService.buildEmployeeAccountName(employee)
+        : account.accountName;
+    const docTotalAmount = Math.max(0.01, netPayable > 0 ? netPayable : salaryAmount);
 
     const expenseDoc = await expenseRepository.createExpense(
       {
@@ -369,10 +411,10 @@ const recordSalary = async (workspaceId, user, payload, ctx = {}) => {
         categoryId: category?._id || null,
         categoryNameSnapshot,
         categoryKind,
-        expenseAccountId: account._id,
-        expenseAccountCodeSnapshot: account.accountCode,
-        expenseAccountNameSnapshot: account.accountName,
-        payableAccountId: null,
+        expenseAccountId: primaryExpenseAccId,
+        expenseAccountCodeSnapshot: primaryExpenseAccCode,
+        expenseAccountNameSnapshot: primaryExpenseAccName,
+        payableAccountId: empLedgerId,
         title,
         notes: payload.notes || "",
         payeeName: employee.fullName,
@@ -391,7 +433,8 @@ const recordSalary = async (workspaceId, user, payload, ctx = {}) => {
           designationSnapshot: employee.designation || "",
           employmentTypeSnapshot: employee.employmentType || "",
           salaryCycle: employee.salaryConfig?.salaryCycle || "MONTHLY",
-          paymentSplitMode: netPayable > 0 ? paymentSplitMode : null,
+          paymentSplitMode,
+          settlementMode,
           cashAmount: preparedPayments.cashAmount,
           bankAmount: preparedPayments.bankAmount,
           employeeBankSnapshot,
@@ -403,7 +446,7 @@ const recordSalary = async (workspaceId, user, payload, ctx = {}) => {
           advanceRecoveredAmount,
           netSalaryAmount: netPayable,
         },
-        baseAmount: Math.max(0.01, netPayable > 0 ? netPayable : salaryAmount),
+        baseAmount: docTotalAmount,
         isGstApplied: false,
         gstInclusive: false,
         gstRate: 0,
@@ -414,11 +457,11 @@ const recordSalary = async (workspaceId, user, payload, ctx = {}) => {
         igstAmount: 0,
         gstAmount: 0,
         roundOffAmount: 0,
-        totalAmount: Math.max(0.01, netPayable > 0 ? netPayable : salaryAmount),
-        paidAmount: netPayable,
-        dueAmount: 0,
+        totalAmount: docTotalAmount,
+        paidAmount: paidNow,
+        dueAmount,
         status: EXPENSE_STATUS.POSTED,
-        paymentStatus: EXPENSE_PAYMENT_STATUS.PAID,
+        paymentStatus,
         payments: [],
         journalVoucherId: jv._id,
         journalVoucherNumber: jv.voucherNumber,
@@ -448,7 +491,7 @@ const recordSalary = async (workspaceId, user, payload, ctx = {}) => {
         expense: expenseDoc,
         prepared: prep,
         journalVoucher: jv,
-        expenseAccountId: account._id,
+        expenseAccountId: empLedgerId,
         sourceType: CASH_SOURCE_TYPE.EXPENSE,
         voucherDate: expenseDate,
         referenceNumber: srcInput.referenceNumber || expenseNumber,
@@ -489,15 +532,12 @@ const recordSalary = async (workspaceId, user, payload, ctx = {}) => {
       await expenseDoc.save({ session });
     }
 
-    // Atomically sync Employee advanceBalance & last paid summary
-    if (paymentNature === SALARY_PAYMENT_NATURE.ADVANCE) {
-      employee.advanceBalance = round2(Number(employee.advanceBalance || 0) + netPayable);
-    } else {
-      if (advanceRecoveredAmount > 0.005) {
-        employee.advanceBalance = round2(
-          Math.max(0, Number(employee.advanceBalance || 0) - advanceRecoveredAmount)
-        );
-      }
+    // Atomically sync Employee advanceBalance & last salary summary from live personal ledger
+    await employeeLedgerService.syncEmployeeAdvanceBalanceFromLedger(employee, {
+      session,
+      persist: false,
+    });
+    if (paymentNature === SALARY_PAYMENT_NATURE.SALARY) {
       employee.lastSalaryPaidAt = expenseDate;
       employee.lastSalaryPeriodMonth = payPeriodMonth;
     }
@@ -586,14 +626,6 @@ const getSalaryById = async (salaryId, workspaceId, companyId, ctx = {}) => {
   });
 };
 
-const paySalaryDue = async (salaryId, workspaceId, companyId, user, payload, ctx = {}) => {
-  const resolvedCompanyId = await resolveSalaryCompanyForMutation(salaryId, workspaceId, companyId);
-  return expenseService.payExpense(salaryId, workspaceId, resolvedCompanyId, user, payload, {
-    branchId: ctx.branchId,
-    isStoreLevel: ctx.isStoreLevel,
-  });
-};
-
 const cancelSalary = async (salaryId, workspaceId, companyId, user, reason, ctx = {}) => {
   const resolvedCompanyId = await resolveSalaryCompanyForMutation(salaryId, workspaceId, companyId);
   return expenseService.cancelExpense(salaryId, workspaceId, resolvedCompanyId, user, reason, {
@@ -606,6 +638,5 @@ export default {
   recordSalary,
   listSalaries,
   getSalaryById,
-  paySalaryDue,
   cancelSalary,
 };

@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 import Employee from "../models/employee.model.js";
 import Expense from "../../finance/expenses/models/expense.model.js";
+import AccountBalance from "../../finance/account-balances/models/accountBalance.model.js";
 import { EMPLOYEE_STATUS, SALARY_CYCLE } from "../constants/employee.constant.js";
 
 const toObjectId = (value) => {
@@ -18,6 +19,8 @@ const buildSortSpec = (sortKey = "recent") => {
       return { fullName: -1, _id: -1 };
     case "salary_desc":
       return { "salaryConfig.baseSalary": -1, fullName: 1, _id: -1 };
+    case "balance_desc":
+      return { outstandingAmount: -1, fullName: 1, _id: -1 };
     case "code_asc":
       return { employeeCode: 1, _id: 1 };
     case "recent":
@@ -170,6 +173,10 @@ const listEmployees = async (workspaceId, companyId, filters = {}) => {
         nonErpCount: 0,
         estimatedMonthlyPayroll: 0,
         totalAdvanceHeld: 0,
+        totalPayableCr: 0,
+        totalAdvanceDr: 0,
+        netPayrollBalance: 0,
+        netPayrollBalanceType: "settled",
       },
     };
   }
@@ -179,106 +186,199 @@ const listEmployees = async (workspaceId, companyId, filters = {}) => {
   const limit = fetchAll ? 500 : Math.min(200, Math.max(1, Number(filters.limit) || 25));
   const skip = fetchAll ? 0 : (page - 1) * limit;
   const sort = buildSortSpec(filters.sort);
+  const accountBalanceCollection = AccountBalance.collection?.name || "accountbalances";
 
-  const [facetResult] = await Employee.aggregate([
+  const pipeline = [
     { $match: match },
     {
-      $facet: {
-        summary: [
-          {
-            $group: {
-              _id: null,
-              totalEmployees: { $sum: 1 },
-              activeCount: {
-                $sum: { $cond: [{ $in: ["$status", [EMPLOYEE_STATUS.ACTIVE, "on_leave"]] }, 1, 0] },
-              },
-              inactiveCount: {
-                $sum: {
-                  $cond: [{ $in: ["$status", [EMPLOYEE_STATUS.INACTIVE, "resigned"]] }, 1, 0],
-                },
-              },
-              erpLinkedCount: {
-                $sum: { $cond: [{ $eq: ["$hasErpAccess", true] }, 1, 0] },
-              },
-              nonErpCount: {
-                $sum: { $cond: [{ $ne: ["$hasErpAccess", true] }, 1, 0] },
-              },
-              totalAdvanceHeld: {
-                $sum: { $ifNull: ["$advanceBalance", 0] },
-              },
-              estimatedMonthlyPayroll: {
-                $sum: {
-                  $cond: [
-                    { $in: ["$status", [EMPLOYEE_STATUS.ACTIVE, "on_leave"]] },
-                    {
-                      $switch: {
-                        branches: [
-                          {
-                            case: { $eq: ["$salaryConfig.salaryCycle", SALARY_CYCLE.WEEKLY] },
-                            then: { $multiply: [{ $ifNull: ["$salaryConfig.baseSalary", 0] }, 4] },
-                          },
-                          {
-                            case: { $eq: ["$salaryConfig.salaryCycle", SALARY_CYCLE.DAILY] },
-                            then: { $multiply: [{ $ifNull: ["$salaryConfig.baseSalary", 0] }, 26] },
-                          },
-                        ],
-                        default: { $ifNull: ["$salaryConfig.baseSalary", 0] },
-                      },
-                    },
-                    0,
-                  ],
-                },
-              },
-            },
-          },
-        ],
-        rows: [
-          { $sort: sort },
-          { $skip: skip },
-          { $limit: limit },
-          {
-            $lookup: {
-              from: "branches",
-              localField: "branchId",
-              foreignField: "_id",
-              as: "branchDoc",
-              pipeline: [{ $project: { name: 1, branchCode: 1, code: 1 } }],
-            },
-          },
-          {
-            $lookup: {
-              from: "companies",
-              localField: "companyId",
-              foreignField: "_id",
-              as: "companyDoc",
-              pipeline: [{ $project: { name: 1, legalName: 1, code: 1 } }],
-            },
-          },
-          {
-            $lookup: {
-              from: "users",
-              localField: "userId",
-              foreignField: "_id",
-              as: "userDoc",
-              pipeline: [{ $project: { fullName: 1, email: 1, phone: 1, userCode: 1, isActive: 1 } }],
-            },
-          },
-          {
-            $addFields: {
-              branch: { $arrayElemAt: ["$branchDoc", 0] },
-              company: { $arrayElemAt: ["$companyDoc", 0] },
-              user: { $arrayElemAt: ["$userDoc", 0] },
-            },
-          },
-          { $project: { branchDoc: 0, companyDoc: 0, userDoc: 0 } },
-        ],
+      $lookup: {
+        from: accountBalanceCollection,
+        localField: "ledgerAccountId",
+        foreignField: "accountId",
+        as: "_ledgerBalDoc",
+        pipeline: [{ $project: { debitTotal: 1, creditTotal: 1, balance: 1, balanceType: 1 } }],
       },
     },
-  ]);
+    {
+      $addFields: {
+        _balDoc: { $arrayElemAt: ["$_ledgerBalDoc", 0] },
+        _opAmt: { $ifNull: ["$openingBalance", 0] },
+        _opType: { $toLower: { $ifNull: ["$openingBalanceType", "cr"] } },
+      },
+    },
+    {
+      $addFields: {
+        totalDebit: {
+          $cond: [
+            { $ne: ["$_balDoc", null] },
+            { $ifNull: ["$_balDoc.debitTotal", 0] },
+            { $cond: [{ $eq: ["$_opType", "dr"] }, "$_opAmt", 0] },
+          ],
+        },
+        totalCredit: {
+          $cond: [
+            { $ne: ["$_balDoc", null] },
+            { $ifNull: ["$_balDoc.creditTotal", 0] },
+            { $cond: [{ $eq: ["$_opType", "cr"] }, "$_opAmt", 0] },
+          ],
+        },
+      },
+    },
+    {
+      $addFields: {
+        _netDiff: { $subtract: ["$totalCredit", "$totalDebit"] },
+      },
+    },
+    {
+      $addFields: {
+        outstandingAmount: { $round: [{ $abs: "$_netDiff" }, 2] },
+        balanceType: {
+          $cond: [
+            { $lte: [{ $abs: "$_netDiff" }, 0.005] },
+            "settled",
+            { $cond: [{ $gt: ["$_netDiff", 0] }, "cr", "dr"] },
+          ],
+        },
+        payableBalance: {
+          $cond: [{ $gt: ["$_netDiff", 0.005] }, { $round: ["$_netDiff", 2] }, 0],
+        },
+        advanceBalance: {
+          $cond: [
+            { $lt: ["$_netDiff", -0.005] },
+            { $round: [{ $abs: "$_netDiff" }, 2] },
+            0,
+          ],
+        },
+      },
+    },
+    {
+      $project: {
+        _ledgerBalDoc: 0,
+        _balDoc: 0,
+        _opAmt: 0,
+        _opType: 0,
+        _netDiff: 0,
+      },
+    },
+  ];
+
+  if (filters.balanceType && filters.balanceType !== "all") {
+    pipeline.push({ $match: { balanceType: String(filters.balanceType).toLowerCase() } });
+  }
+
+  pipeline.push({
+    $facet: {
+      summary: [
+        {
+          $group: {
+            _id: null,
+            totalEmployees: { $sum: 1 },
+            activeCount: {
+              $sum: { $cond: [{ $in: ["$status", [EMPLOYEE_STATUS.ACTIVE, "on_leave"]] }, 1, 0] },
+            },
+            inactiveCount: {
+              $sum: {
+                $cond: [{ $in: ["$status", [EMPLOYEE_STATUS.INACTIVE, "resigned"]] }, 1, 0],
+              },
+            },
+            erpLinkedCount: {
+              $sum: { $cond: [{ $eq: ["$hasErpAccess", true] }, 1, 0] },
+            },
+            nonErpCount: {
+              $sum: { $cond: [{ $ne: ["$hasErpAccess", true] }, 1, 0] },
+            },
+            totalAdvanceHeld: {
+              $sum: { $ifNull: ["$advanceBalance", 0] },
+            },
+            totalPayableCr: {
+              $sum: { $ifNull: ["$payableBalance", 0] },
+            },
+            totalAdvanceDr: {
+              $sum: { $ifNull: ["$advanceBalance", 0] },
+            },
+            estimatedMonthlyPayroll: {
+              $sum: {
+                $cond: [
+                  { $in: ["$status", [EMPLOYEE_STATUS.ACTIVE, "on_leave"]] },
+                  {
+                    $switch: {
+                      branches: [
+                        {
+                          case: { $eq: ["$salaryConfig.salaryCycle", SALARY_CYCLE.WEEKLY] },
+                          then: { $multiply: [{ $ifNull: ["$salaryConfig.baseSalary", 0] }, 4] },
+                        },
+                        {
+                          case: { $eq: ["$salaryConfig.salaryCycle", SALARY_CYCLE.DAILY] },
+                          then: { $multiply: [{ $ifNull: ["$salaryConfig.baseSalary", 0] }, 26] },
+                        },
+                      ],
+                      default: { $ifNull: ["$salaryConfig.baseSalary", 0] },
+                    },
+                  },
+                  0,
+                ],
+              },
+            },
+          },
+        },
+      ],
+      rows: [
+        { $sort: sort },
+        { $skip: skip },
+        { $limit: limit },
+        {
+          $lookup: {
+            from: "branches",
+            localField: "branchId",
+            foreignField: "_id",
+            as: "branchDoc",
+            pipeline: [{ $project: { name: 1, branchCode: 1, code: 1 } }],
+          },
+        },
+        {
+          $lookup: {
+            from: "companies",
+            localField: "companyId",
+            foreignField: "_id",
+            as: "companyDoc",
+            pipeline: [{ $project: { name: 1, legalName: 1, code: 1 } }],
+          },
+        },
+        {
+          $lookup: {
+            from: "users",
+            localField: "userId",
+            foreignField: "_id",
+            as: "userDoc",
+            pipeline: [{ $project: { fullName: 1, email: 1, phone: 1, userCode: 1, isActive: 1 } }],
+          },
+        },
+        {
+          $addFields: {
+            branch: { $arrayElemAt: ["$branchDoc", 0] },
+            company: { $arrayElemAt: ["$companyDoc", 0] },
+            user: { $arrayElemAt: ["$userDoc", 0] },
+          },
+        },
+        { $project: { branchDoc: 0, companyDoc: 0, userDoc: 0 } },
+      ],
+    },
+  });
+
+  const [facetResult] = await Employee.aggregate(pipeline);
 
   const rawSummary = facetResult?.summary?.[0] || {};
   const total = Number(rawSummary.totalEmployees) || 0;
   const employees = facetResult?.rows || [];
+  const totalPayableCr = Math.round((Number(rawSummary.totalPayableCr) || 0) * 100) / 100;
+  const totalAdvanceDr =
+    Math.round(
+      (Number(rawSummary.totalAdvanceDr ?? rawSummary.totalAdvanceHeld) || 0) * 100
+    ) / 100;
+  const netDiff = Math.round((totalPayableCr - totalAdvanceDr) * 100) / 100;
+  const netPayrollBalance = Math.round(Math.abs(netDiff) * 100) / 100;
+  const netPayrollBalanceType =
+    netPayrollBalance <= 0.005 ? "settled" : netDiff > 0 ? "cr" : "dr";
 
   return {
     employees,
@@ -293,7 +393,11 @@ const listEmployees = async (workspaceId, companyId, filters = {}) => {
       erpLinkedCount: Number(rawSummary.erpLinkedCount) || 0,
       nonErpCount: Number(rawSummary.nonErpCount) || 0,
       estimatedMonthlyPayroll: Math.round((Number(rawSummary.estimatedMonthlyPayroll) || 0) * 100) / 100,
-      totalAdvanceHeld: Math.round((Number(rawSummary.totalAdvanceHeld) || 0) * 100) / 100,
+      totalAdvanceHeld: totalAdvanceDr,
+      totalPayableCr,
+      totalAdvanceDr,
+      netPayrollBalance,
+      netPayrollBalanceType,
     },
   };
 };

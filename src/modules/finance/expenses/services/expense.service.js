@@ -15,6 +15,7 @@ import { BANK_TRANSACTION_STATUS } from "../../treasury/bank-management/bank-tra
 import sequenceCounterService from "../../shared/sequenceCounter.service.js";
 import { getISTDateString, getISTDayBounds, getISTParts } from "../../../../utils/istDate.js";
 import Employee from "../../../employees/models/employee.model.js";
+import employeeLedgerService from "../../../employees/services/employeeLedger.service.js";
 import Expense from "../models/expense.model.js";
 import ExpenseCategory from "../models/expenseCategory.model.js";
 import expenseRepository from "../repositories/expense.repository.js";
@@ -824,8 +825,31 @@ const payExpense = async (
       session,
     });
 
-    // Resolve payable account (backfill if missing)
+    // Resolve payable account (employee personal ledger if employee voucher, else COA fallback)
+    let linkedEmployee = null;
+    if (expense.employeeId) {
+      linkedEmployee = await Employee.findOne({
+        _id: expense.employeeId,
+        workspaceId,
+        isDeleted: false,
+      }).session(session);
+    }
+
     let payableAccountId = expense.payableAccountId;
+    if (!payableAccountId && linkedEmployee) {
+      const empAccount = await employeeLedgerService.ensureEmployeeLedgerAccount(
+        linkedEmployee,
+        workspaceId,
+        companyId,
+        actor.id,
+        session
+      );
+      payableAccountId = empAccount?._id || linkedEmployee.ledgerAccountId;
+      if (payableAccountId) {
+        expense.payableAccountId = payableAccountId;
+      }
+    }
+
     if (!payableAccountId) {
       const payableAcc = await expenseAccountingService.resolveExpensePayableAccount(
         workspaceId,
@@ -918,6 +942,11 @@ const payExpense = async (
     expense.updatedByEmail = actor.email;
 
     await expense.save({ session });
+    if (linkedEmployee && linkedEmployee.ledgerAccountId) {
+      await employeeLedgerService.syncEmployeeAdvanceBalanceFromLedger(linkedEmployee, {
+        session,
+      });
+    }
     await session.commitTransaction();
 
     return getExpenseById(expense._id, workspaceId, companyId);
@@ -1041,19 +1070,35 @@ const cancelExpense = async (
       const emp = await Employee.findOne({ _id: expense.employeeId }).session(session);
       if (emp) {
         const nature = expense.salaryMeta.paymentNature;
-        if (nature === "ADVANCE" || nature === "SALARY_ADVANCE") {
-          const advanceIssued = round2(expense.paidAmount || expense.totalAmount || 0);
-          if (Number(emp.advanceBalance || 0) + 0.01 < advanceIssued) {
-            throw new ApiError(
-              409,
-              "Cannot cancel this salary advance because part of it has already been recovered in a subsequent salary voucher. Cancel the recovering salary voucher first."
+        if (emp.ledgerAccountId) {
+          if (nature === "ADVANCE" || nature === "SALARY_ADVANCE") {
+            const advanceIssued = round2(expense.paidAmount || expense.totalAmount || 0);
+            if (Number(emp.advanceBalance || 0) + 0.01 < advanceIssued) {
+              throw new ApiError(
+                409,
+                "Cannot cancel this salary advance because part of it has already been recovered in a subsequent salary voucher. Cancel the recovering salary voucher first."
+              );
+            }
+          }
+          await employeeLedgerService.syncEmployeeAdvanceBalanceFromLedger(emp, {
+            session,
+            persist: false,
+          });
+        } else {
+          if (nature === "ADVANCE" || nature === "SALARY_ADVANCE") {
+            const advanceIssued = round2(expense.paidAmount || expense.totalAmount || 0);
+            if (Number(emp.advanceBalance || 0) + 0.01 < advanceIssued) {
+              throw new ApiError(
+                409,
+                "Cannot cancel this salary advance because part of it has already been recovered in a subsequent salary voucher. Cancel the recovering salary voucher first."
+              );
+            }
+            emp.advanceBalance = round2(Math.max(0, Number(emp.advanceBalance || 0) - advanceIssued));
+          } else if (Number(expense.salaryMeta.advanceRecoveredAmount || 0) > 0) {
+            emp.advanceBalance = round2(
+              Number(emp.advanceBalance || 0) + Number(expense.salaryMeta.advanceRecoveredAmount || 0)
             );
           }
-          emp.advanceBalance = round2(Math.max(0, Number(emp.advanceBalance || 0) - advanceIssued));
-        } else if (Number(expense.salaryMeta.advanceRecoveredAmount || 0) > 0) {
-          emp.advanceBalance = round2(
-            Number(emp.advanceBalance || 0) + Number(expense.salaryMeta.advanceRecoveredAmount || 0)
-          );
         }
 
         if (nature === "SALARY" || nature === "MONTHLY_SALARY") {

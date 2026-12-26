@@ -92,6 +92,8 @@ export const createEmployeeSchema = Joi.object({
   panNumber: panFieldSchema,
   aadhaarLast4: aadhaarLast4FieldSchema,
   salaryConfig: salaryConfigSchema.optional(),
+  openingBalance: Joi.number().min(0).max(50000000).default(0),
+  openingBalanceType: Joi.string().valid("dr", "cr").default("dr"),
 
   notes: Joi.string().trim().max(800).allow("", null).optional(),
   status: Joi.string()
@@ -121,6 +123,8 @@ export const updateEmployeeSchema = Joi.object({
   panNumber: panFieldSchema,
   aadhaarLast4: aadhaarLast4FieldSchema,
   salaryConfig: salaryConfigSchema.optional(),
+  openingBalance: Joi.number().min(0).max(50000000).optional(),
+  openingBalanceType: Joi.string().valid("dr", "cr").optional(),
 
   notes: Joi.string().trim().max(800).allow("", null).optional(),
   status: Joi.string()
@@ -142,8 +146,9 @@ export const listEmployeesQuerySchema = Joi.object({
     .optional(),
   designation: Joi.string().trim().max(60).allow("", null).optional(),
   hasErpAccess: Joi.string().valid("true", "false", "all").allow("", null).optional(),
+  balanceType: Joi.string().valid("all", "dr", "cr", "settled").allow("", null).optional(),
   sort: Joi.string()
-    .valid("recent", "name_asc", "name_desc", "salary_desc", "code_asc")
+    .valid("recent", "name_asc", "name_desc", "salary_desc", "balance_desc", "code_asc")
     .default("recent"),
   page: Joi.number().integer().min(1).default(1),
   limit: Joi.number().integer().min(1).max(200).default(25),
@@ -171,4 +176,14 @@ export const updateEmployeeStatusSchema = Joi.object({
 
 export const linkEmployeeUserSchema = Joi.object({
   workspaceMemberId: nullableObjectId.required(),
+});
+
+export const getEmployeeLedgerQuerySchema = Joi.object({
+  search: Joi.string().trim().max(120).allow("", null).optional(),
+  startDate: Joi.date().iso().allow("", null).optional(),
+  endDate: Joi.date().iso().allow("", null).optional(),
+  sort: Joi.string().trim().max(60).allow("", null).optional(),
+  page: Joi.number().integer().min(1).default(1),
+  limit: Joi.number().integer().min(1).max(200).default(25),
+  all: Joi.alternatives().try(Joi.boolean(), Joi.string().valid("true", "false")).optional(),
 });

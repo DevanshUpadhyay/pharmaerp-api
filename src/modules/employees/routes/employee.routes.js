@@ -15,6 +15,9 @@ import {
   updateEmployee,
   updateEmployeeStatus,
   deleteEmployee,
+  getEmployeeLedger,
+  getEmployeeOutstanding,
+  recalculateEmployeeLedger,
 } from "../controllers/employee.controller.js";
 
 import {
@@ -24,6 +27,7 @@ import {
   linkableUsersQuerySchema,
   employeeIdParamSchema,
   updateEmployeeStatusSchema,
+  getEmployeeLedgerQuerySchema,
 } from "../validations/employee.validation.js";
 
 const router = Router();
@@ -96,6 +100,44 @@ router.patch(
   validate(employeeIdParamSchema, "params"),
   validate(updateEmployeeStatusSchema, "body"),
   updateEmployeeStatus
+);
+
+router.get(
+  "/:employeeId/ledger",
+  requireWorkAccess({ minLevel: "store" }),
+  permissionMiddleware([
+    PERMISSIONS.EMPLOYEE_VIEW,
+    PERMISSIONS.EMPLOYEE_UPDATE,
+    PERMISSIONS.SALARY_VIEW,
+    PERMISSIONS.SALARY_CREATE,
+  ]),
+  validate(employeeIdParamSchema, "params"),
+  validate(getEmployeeLedgerQuerySchema, "query"),
+  getEmployeeLedger
+);
+
+router.get(
+  "/:employeeId/outstanding",
+  requireWorkAccess({ minLevel: "store" }),
+  permissionMiddleware([
+    PERMISSIONS.EMPLOYEE_VIEW,
+    PERMISSIONS.EMPLOYEE_UPDATE,
+    PERMISSIONS.SALARY_VIEW,
+    PERMISSIONS.SALARY_CREATE,
+  ]),
+  validate(employeeIdParamSchema, "params"),
+  getEmployeeOutstanding
+);
+
+router.post(
+  "/:employeeId/ledger/recalculate",
+  requireWorkAccess({ minLevel: "store" }),
+  permissionMiddleware([
+    PERMISSIONS.EMPLOYEE_UPDATE,
+    PERMISSIONS.SALARY_CREATE,
+  ]),
+  validate(employeeIdParamSchema, "params"),
+  recalculateEmployeeLedger
 );
 
 router.delete(

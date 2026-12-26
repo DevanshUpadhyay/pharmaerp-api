@@ -43,7 +43,9 @@ const getRequestContext = (req) => {
     canViewBankBalance:
       isBusinessLevel ||
       hasPerm(PERMISSIONS.BANK_ACCOUNT_VIEW) ||
-      hasPerm(PERMISSIONS.EXPENSE_CREATE),
+      hasPerm(PERMISSIONS.EXPENSE_CREATE) ||
+      hasPerm(PERMISSIONS.SALARY_CREATE) ||
+      hasPerm(PERMISSIONS.SALARY_VIEW),
   };
 };
 

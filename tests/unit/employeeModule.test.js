@@ -9,6 +9,7 @@ import { SYSTEM_ROLES } from "../../src/modules/core/access-control/constants/ro
 import Employee from "../../src/modules/employees/models/employee.model.js";
 import employeeRepository from "../../src/modules/employees/repositories/employee.repository.js";
 import employeeService from "../../src/modules/employees/services/employee.service.js";
+import employeeLedgerService from "../../src/modules/employees/services/employeeLedger.service.js";
 import {
   createEmployeeSchema,
   updateEmployeeSchema,
@@ -147,6 +148,12 @@ describe("Employee Module — Permissions, Branch Isolation, Non-ERP Workers & P
 
   // 4. Non-ERP worker creation (no email/password/user required) + EMP sequence generation
   it("creates a non-ERP branch employee without email or ERP user link and issues EMP code", async () => {
+    jest.spyOn(mongoose, "startSession").mockResolvedValue({
+      startTransaction: jest.fn(),
+      commitTransaction: jest.fn().mockResolvedValue(undefined),
+      abortTransaction: jest.fn().mockResolvedValue(undefined),
+      endSession: jest.fn(),
+    });
     jest.spyOn(branchRepository, "findBranchById").mockResolvedValue({
       _id: branchA,
       workspaceId,
@@ -162,6 +169,19 @@ describe("Employee Module — Permissions, Branch Isolation, Non-ERP Workers & P
       capturedCreate = { _id: new mongoose.Types.ObjectId(), ...doc };
       return capturedCreate;
     });
+    jest
+      .spyOn(employeeLedgerService, "ensureEmployeeLedgerAccount")
+      .mockResolvedValue({ _id: new mongoose.Types.ObjectId(), accountCode: "EMP-2026-00001" });
+    jest
+      .spyOn(employeeLedgerService, "computeEmployeeLedgerStanding")
+      .mockResolvedValue({
+        totalDebit: 0,
+        totalCredit: 0,
+        outstandingAmount: 0,
+        balanceType: "settled",
+        payableBalance: 0,
+        advanceBalance: 0,
+      });
     jest
       .spyOn(employeeRepository, "findById")
       .mockImplementation(async () => ({ ...capturedCreate }));
@@ -247,6 +267,12 @@ describe("Employee Module — Permissions, Branch Isolation, Non-ERP Workers & P
     ).rejects.toThrow(/already linked to employee/i);
 
     // Succeeds when unlinked
+    jest.spyOn(mongoose, "startSession").mockResolvedValue({
+      startTransaction: jest.fn(),
+      commitTransaction: jest.fn().mockResolvedValue(undefined),
+      abortTransaction: jest.fn().mockResolvedValue(undefined),
+      endSession: jest.fn(),
+    });
     jest.spyOn(employeeRepository, "findByUserInWorkspace").mockResolvedValueOnce(null);
     jest
       .spyOn(sequenceCounterService, "generateFormattedNumber")
@@ -255,6 +281,19 @@ describe("Employee Module — Permissions, Branch Isolation, Non-ERP Workers & P
       _id: new mongoose.Types.ObjectId(),
       ...doc,
     }));
+    jest
+      .spyOn(employeeLedgerService, "ensureEmployeeLedgerAccount")
+      .mockResolvedValue({ _id: new mongoose.Types.ObjectId(), accountCode: "EMP-2026-00003" });
+    jest
+      .spyOn(employeeLedgerService, "computeEmployeeLedgerStanding")
+      .mockResolvedValue({
+        totalDebit: 0,
+        totalCredit: 0,
+        outstandingAmount: 0,
+        balanceType: "settled",
+        payableBalance: 0,
+        advanceBalance: 0,
+      });
     jest.spyOn(employeeRepository, "findById").mockImplementation(async () => ({
       employeeCode: "EMP-2026-00003",
       hasErpAccess: true,

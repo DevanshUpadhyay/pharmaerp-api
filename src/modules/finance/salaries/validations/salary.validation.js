@@ -8,6 +8,7 @@ import {
 import {
   SALARY_PAYMENT_NATURE,
   SALARY_PAYMENT_SPLIT_MODE,
+  SALARY_SETTLEMENT_MODE,
   LEGACY_SALARY_NATURES,
 } from "../constants/salary.constant.js";
 
@@ -20,7 +21,7 @@ const denominationSchema = Joi.object({
   subtotal: Joi.number().min(0).optional(),
 });
 
-const cashPaymentSchema = Joi.object({
+export const cashPaymentSchema = Joi.object({
   amount: Joi.number().positive().max(50000000).optional(),
   cashPartition: Joi.string()
     .valid(...Object.values(EXPENSE_CASH_PARTITION))
@@ -32,7 +33,7 @@ const cashPaymentSchema = Joi.object({
   note: Joi.string().trim().max(400).allow("", null).optional(),
 });
 
-const bankPaymentSchema = Joi.object({
+export const bankPaymentSchema = Joi.object({
   amount: Joi.number().positive().max(50000000).optional(),
   bankAccountId: objectIdString.required().messages({
     "string.length": "Select a valid company Bank Account",
@@ -63,19 +64,28 @@ export const createSalarySchema = Joi.object({
   paymentNature: Joi.string()
     .valid(...Object.values(SALARY_PAYMENT_NATURE))
     .default(SALARY_PAYMENT_NATURE.SALARY),
-  payPeriodMonth: Joi.string().trim().pattern(monthPattern).required().messages({
-    "string.pattern.base": "Pay period month must be in YYYY-MM format",
+  payPeriodMonth: Joi.when("paymentNature", {
+    is: SALARY_PAYMENT_NATURE.ADVANCE,
+    then: Joi.string().trim().pattern(monthPattern).allow("", null).optional().messages({
+      "string.pattern.base": "Pay period month must be in YYYY-MM format",
+    }),
+    otherwise: Joi.string().trim().pattern(monthPattern).required().messages({
+      "string.pattern.base": "Pay period month must be in YYYY-MM format",
+      "any.required": "Pay period month is required",
+    }),
   }),
   expenseDate: Joi.date().iso().optional(),
   salaryAmount: Joi.number().min(0.01).max(50000000).optional(),
   basePay: Joi.number().min(0.01).max(50000000).optional(),
   advanceRecoveredAmount: Joi.number().min(0).max(50000000).default(0),
+  settlementMode: Joi.string()
+    .valid(SALARY_SETTLEMENT_MODE.FULL)
+    .default(SALARY_SETTLEMENT_MODE.FULL),
   paymentSplitMode: Joi.string()
     .valid(...Object.values(SALARY_PAYMENT_SPLIT_MODE))
     .default(SALARY_PAYMENT_SPLIT_MODE.CASH),
   cashPayment: cashPaymentSchema.allow(null).optional(),
   bankPayment: bankPaymentSchema.allow(null).optional(),
-  allowDuplicateMonth: Joi.boolean().default(false),
   notes: Joi.string().trim().max(800).allow("", null).optional(),
   billReferenceNumber: Joi.string().trim().max(80).allow("", null).optional(),
   idempotencyKey: Joi.string().trim().max(120).allow("", null).optional(),

@@ -12,6 +12,7 @@ import {
   isShiftForTodayIST,
 } from "../../../operations/shared/sessionDate.js";
 import { getTodayISTString } from "../../../../utils/istDate.js";
+import branchRepository from "../../../organization/branches/repositories/branch.repository.js";
 import { EXPENSE_BANK_PAYMENT_MODES } from "../constants/expense.constant.js";
 
 export const maskAccountNumber = (accountNumber = "") => {
@@ -31,13 +32,23 @@ const getPaymentSources = async (
   companyId,
   { branchId = null, isBusinessLevel = false, canViewBankBalance = true } = {}
 ) => {
-  if (!companyId || !mongoose.Types.ObjectId.isValid(companyId)) {
+  let resolvedCompanyId = companyId;
+  if ((!resolvedCompanyId || !mongoose.Types.ObjectId.isValid(resolvedCompanyId)) && branchId && mongoose.Types.ObjectId.isValid(branchId)) {
+    const branch = await branchRepository.findBranchById(branchId, {
+      select: "workspaceId companyId",
+    });
+    if (branch && String(branch.workspaceId) === String(workspaceId)) {
+      resolvedCompanyId = String(branch.companyId);
+    }
+  }
+
+  if (!resolvedCompanyId || !mongoose.Types.ObjectId.isValid(resolvedCompanyId)) {
     throw new ApiError(400, "Select a single company to load expense payment sources.");
   }
 
   const bankDocs = await BankAccount.find({
     workspaceId,
-    companyId,
+    companyId: resolvedCompanyId,
     isDeleted: false,
     isActive: true,
   })
@@ -49,7 +60,7 @@ const getPaymentSources = async (
   const balanceMap = new Map();
   if (ledgerIds.length > 0 && canViewBankBalance) {
     const balances = await AccountBalance.find({
-      companyId,
+      companyId: resolvedCompanyId,
       accountId: { $in: ledgerIds },
     })
       .select("accountId balance balanceType debitTotal creditTotal")
@@ -91,11 +102,11 @@ const getPaymentSources = async (
   let cashCounter = null;
   if (branchId && mongoose.Types.ObjectId.isValid(branchId)) {
     const [branchCash, cashBalance, activeDay, activeShift] = await Promise.all([
-      BranchCash.findOne({ workspaceId, companyId, branchId, isActive: true }).lean(),
-      BranchCashBalance.findOne({ companyId, branchId }).lean(),
+      BranchCash.findOne({ workspaceId, companyId: resolvedCompanyId, branchId, isActive: true }).lean(),
+      BranchCashBalance.findOne({ companyId: resolvedCompanyId, branchId }).lean(),
       BusinessDay.findOne({
         workspaceId,
-        companyId,
+        companyId: resolvedCompanyId,
         branchId,
         status: { $in: ["open", "closing"] },
       })
@@ -103,7 +114,7 @@ const getPaymentSources = async (
         .lean(),
       Shift.findOne({
         workspaceId,
-        companyId,
+        companyId: resolvedCompanyId,
         branchId,
         status: { $in: ["open", "closing"] },
       })

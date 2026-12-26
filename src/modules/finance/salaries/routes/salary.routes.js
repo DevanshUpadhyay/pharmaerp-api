@@ -6,10 +6,7 @@ import { requireWorkAccess } from "../../../../middlewares/workAccess.middleware
 import permissionMiddleware from "../../../../middlewares/permission.middleware.js";
 import validate from "../../../../middlewares/validate.middleware.js";
 import { PERMISSIONS } from "../../../core/access-control/constants/permission.constant.js";
-import {
-  payExpenseSchema,
-  cancelExpenseSchema,
-} from "../../expenses/validations/expense.validation.js";
+import { cancelExpenseSchema } from "../../expenses/validations/expense.validation.js";
 import {
   createSalarySchema,
   listSalariesQuerySchema,
@@ -19,7 +16,6 @@ import {
   listSalaries,
   recordSalary,
   getSalaryById,
-  paySalaryDue,
   cancelSalary,
 } from "../controllers/salary.controller.js";
 
@@ -51,15 +47,6 @@ router.get(
   permissionMiddleware([PERMISSIONS.SALARY_VIEW, PERMISSIONS.SALARY_CREATE]),
   validate(salaryIdParamSchema, "params"),
   getSalaryById
-);
-
-router.post(
-  "/:salaryId/pay",
-  requireWorkAccess({ minLevel: "store" }),
-  permissionMiddleware([PERMISSIONS.SALARY_UPDATE, PERMISSIONS.SALARY_CREATE]),
-  validate(salaryIdParamSchema, "params"),
-  validate(payExpenseSchema, "body"),
-  paySalaryDue
 );
 
 router.post(

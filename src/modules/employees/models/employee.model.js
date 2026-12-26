@@ -204,7 +204,25 @@ const employeeSchema = new mongoose.Schema(
       default: () => ({}),
     },
 
-    // Running advance & payout summary (maintained atomically by salary service)
+    // Personal Chart of Accounts ledger & opening balance (mirrors Supplier / Customer)
+    ledgerAccountId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Account",
+      default: null,
+      index: true,
+    },
+    openingBalance: {
+      type: Number,
+      min: [0, "Opening balance cannot be negative"],
+      default: 0,
+    },
+    openingBalanceType: {
+      type: String,
+      enum: ["dr", "cr"],
+      default: "dr",
+    },
+
+    // Running advance & payout summary (maintained atomically from personal ledger)
     advanceBalance: {
       type: Number,
       min: [0, "Advance balance cannot be negative"],

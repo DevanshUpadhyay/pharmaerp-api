@@ -73,21 +73,6 @@ export const getSalaryById = asyncHandler(async (req, res) => {
     .json(new ApiResponse(200, "Salary voucher fetched successfully", result));
 });
 
-export const paySalaryDue = asyncHandler(async (req, res) => {
-  const ctx = getRequestContext(req);
-  const result = await salaryService.paySalaryDue(
-    req.params.salaryId,
-    req.workspaceId,
-    req.companyId,
-    req.user,
-    req.body,
-    ctx
-  );
-  return res
-    .status(200)
-    .json(new ApiResponse(200, "Salary payment recorded successfully", result));
-});
-
 export const cancelSalary = asyncHandler(async (req, res) => {
   const ctx = getRequestContext(req);
   const result = await salaryService.cancelSalary(

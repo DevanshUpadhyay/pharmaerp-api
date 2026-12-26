@@ -32,6 +32,7 @@ import {
 } from "../../src/modules/finance/salaries/constants/salary.constant.js";
 import { getISTParts } from "../../src/utils/istDate.js";
 import SequenceCounter from "../../src/modules/finance/shared/sequenceCounter.model.js";
+import employeeLedgerService from "../../src/modules/employees/services/employeeLedger.service.js";
 import salaryService from "../../src/modules/finance/salaries/services/salary.service.js";
 import { createSalarySchema } from "../../src/modules/finance/salaries/validations/salary.validation.js";
 
@@ -114,6 +115,7 @@ describe("Direct Pharmacy Salary Module — Cash Denominations, Bank Balance & S
     const salDocId = new mongoose.Types.ObjectId();
     const ctId = new mongoose.Types.ObjectId();
 
+    const empLedgerAccId = new mongoose.Types.ObjectId();
     const employeeDoc = {
       _id: employeeId,
       workspaceId,
@@ -125,12 +127,34 @@ describe("Direct Pharmacy Salary Module — Cash Denominations, Bank Balance & S
       employmentType: "full_time",
       phone: "9876543210",
       advanceBalance: 0,
+      ledgerAccountId: empLedgerAccId,
       salaryConfig: { salaryCycle: "MONTHLY", baseSalary: 12000 },
       save: jest.fn().mockResolvedValue(true),
     };
 
     jest.spyOn(mongoose, "startSession").mockResolvedValue(fakeSession);
     jest.spyOn(Employee, "findOne").mockReturnValue(makeEmployeeQuery(employeeDoc));
+    jest.spyOn(employeeLedgerService, "ensureEmployeeLedgerAccount").mockResolvedValue({
+      _id: empLedgerAccId,
+      accountCode: "EMP-2026-00004",
+      accountName: "Ramesh Helper (EMP-2026-00004) - Employee",
+    });
+    jest.spyOn(employeeLedgerService, "computeEmployeeLedgerStanding").mockResolvedValue({
+      totalDebit: 0,
+      totalCredit: 0,
+      outstandingAmount: 0,
+      balanceType: "settled",
+      payableBalance: 0,
+      advanceBalance: 0,
+    });
+    jest.spyOn(employeeLedgerService, "syncEmployeeAdvanceBalanceFromLedger").mockResolvedValue({
+      totalDebit: 12000,
+      totalCredit: 12000,
+      outstandingAmount: 0,
+      balanceType: "settled",
+      payableBalance: 0,
+      advanceBalance: 0,
+    });
     jest.spyOn(Expense, "findOne").mockReturnValue({
       select: jest.fn().mockReturnValue({ session: jest.fn().mockResolvedValue(null) }),
     });
@@ -224,8 +248,8 @@ describe("Direct Pharmacy Salary Module — Cash Denominations, Bank Balance & S
     const jvLines = jvSpy.mock.calls[0][3].lines;
     const totalDr = jvLines.reduce((s, l) => s + l.debit, 0);
     const totalCr = jvLines.reduce((s, l) => s + l.credit, 0);
-    expect(totalDr).toBe(12000);
-    expect(totalCr).toBe(12000);
+    expect(totalDr).toBe(24000);
+    expect(totalCr).toBe(24000);
 
     expect(createdDoc.payments).toHaveLength(1);
     expect(createdDoc.payments[0].cashTransactionId).toBe(ctId);
@@ -238,7 +262,7 @@ describe("Direct Pharmacy Salary Module — Cash Denominations, Bank Balance & S
   it("records Split (Half Cash + Half Bank) salary w/ Advance recovery in 1 atomic JV & 2 treasury rows", async () => {
     const fakeSession = makeMockSession();
     const salaryAccId = new mongoose.Types.ObjectId();
-    const advanceAccId = new mongoose.Types.ObjectId();
+    const empLedgerAccId = new mongoose.Types.ObjectId();
     const counterCashAccId = new mongoose.Types.ObjectId();
     const bankLedgerAccId = new mongoose.Types.ObjectId();
     const jvId = new mongoose.Types.ObjectId();
@@ -257,6 +281,7 @@ describe("Direct Pharmacy Salary Module — Cash Denominations, Bank Balance & S
       employmentType: "full_time",
       phone: "9988776655",
       advanceBalance: 2000,
+      ledgerAccountId: empLedgerAccId,
       salaryConfig: {
         salaryCycle: "MONTHLY",
         baseSalary: 16000,
@@ -286,9 +311,29 @@ describe("Direct Pharmacy Salary Module — Cash Denominations, Bank Balance & S
     jest.spyOn(Account, "findOne").mockReturnValue({
       session: jest.fn().mockResolvedValue({ _id: salaryAccId, accountCode: "SALARY-EXPENSE", accountName: "Salaries & Wages" }),
     });
-    jest.spyOn(expenseAccountingService, "resolveStaffAdvanceAccount").mockResolvedValue({
-      _id: advanceAccId,
-      accountCode: "STAFF-SALARY-ADVANCE",
+    jest.spyOn(employeeLedgerService, "ensureEmployeeLedgerAccount").mockResolvedValue({
+      _id: empLedgerAccId,
+      accountCode: "EMP-2026-00009",
+      accountName: "Priya Pharmacist (EMP-2026-00009) - Employee",
+    });
+    jest.spyOn(employeeLedgerService, "computeEmployeeLedgerStanding").mockResolvedValue({
+      totalDebit: 2000,
+      totalCredit: 0,
+      outstandingAmount: 2000,
+      balanceType: "dr",
+      payableBalance: 0,
+      advanceBalance: 2000,
+    });
+    jest.spyOn(employeeLedgerService, "syncEmployeeAdvanceBalanceFromLedger").mockImplementation(async (emp) => {
+      emp.advanceBalance = 0;
+      return {
+        totalDebit: 16000,
+        totalCredit: 16000,
+        outstandingAmount: 0,
+        balanceType: "settled",
+        payableBalance: 0,
+        advanceBalance: 0,
+      };
     });
 
     const cashPrep = {
@@ -379,11 +424,12 @@ describe("Direct Pharmacy Salary Module — Cash Denominations, Bank Balance & S
       { branchId, isStoreLevel: true }
     );
 
-    // 4-line balanced JV: Dr Salary Expense 16000 = Cr Advance 2000 + Cr CounterCash 7000 + Cr BankLedger 7000
+    // 5-line balanced JV: Dr Salary Expense 16k + Cr EMP 16k + Dr EMP 14k = Cr CounterCash 7k + Cr BankLedger 7k
     const lines = jvSpy.mock.calls[0][3].lines;
-    expect(lines).toHaveLength(4);
+    expect(lines).toHaveLength(5);
     expect(lines.find((l) => l.accountId === String(salaryAccId)).debit).toBe(16000);
-    expect(lines.find((l) => l.accountId === String(advanceAccId)).credit).toBe(2000);
+    expect(lines.filter((l) => l.accountId === String(empLedgerAccId) && l.credit === 16000)).toHaveLength(1);
+    expect(lines.filter((l) => l.accountId === String(empLedgerAccId) && l.debit === 14000)).toHaveLength(1);
     expect(lines.find((l) => l.accountId === String(counterCashAccId)).credit).toBe(7000);
     expect(lines.find((l) => l.accountId === String(bankLedgerAccId)).credit).toBe(7000);
 
@@ -835,6 +881,7 @@ describe("Direct Pharmacy Salary Module — Cash Denominations, Bank Balance & S
     const jvId = new mongoose.Types.ObjectId();
     const salDocId = new mongoose.Types.ObjectId();
 
+    const customEmpLedgerAccId = new mongoose.Types.ObjectId();
     const employeeDoc = {
       _id: employeeId,
       workspaceId,
@@ -846,12 +893,34 @@ describe("Direct Pharmacy Salary Module — Cash Denominations, Bank Balance & S
       employmentType: "full_time",
       phone: "9876543211",
       advanceBalance: 0,
+      ledgerAccountId: customEmpLedgerAccId,
       salaryConfig: { salaryCycle: "MONTHLY", baseSalary: 14000 },
       save: jest.fn().mockResolvedValue(true),
     };
 
     jest.spyOn(mongoose, "startSession").mockResolvedValue(fakeSession);
     jest.spyOn(Employee, "findOne").mockReturnValue(makeEmployeeQuery(employeeDoc));
+    jest.spyOn(employeeLedgerService, "ensureEmployeeLedgerAccount").mockResolvedValue({
+      _id: customEmpLedgerAccId,
+      accountCode: "EMP-2026-00011",
+      accountName: "Neha Cashier (EMP-2026-00011) - Employee",
+    });
+    jest.spyOn(employeeLedgerService, "computeEmployeeLedgerStanding").mockResolvedValue({
+      totalDebit: 0,
+      totalCredit: 0,
+      outstandingAmount: 0,
+      balanceType: "settled",
+      payableBalance: 0,
+      advanceBalance: 0,
+    });
+    jest.spyOn(employeeLedgerService, "syncEmployeeAdvanceBalanceFromLedger").mockResolvedValue({
+      totalDebit: 14000,
+      totalCredit: 14000,
+      outstandingAmount: 0,
+      balanceType: "settled",
+      payableBalance: 0,
+      advanceBalance: 0,
+    });
     jest.spyOn(Expense, "findOne").mockReturnValue({
       select: jest.fn().mockReturnValue({ session: jest.fn().mockResolvedValue(null) }),
     });
