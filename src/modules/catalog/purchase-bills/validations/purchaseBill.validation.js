@@ -130,3 +130,113 @@ export const rejectIncomingConsignmentSchema = Joi.object({
     "any.required": "Rejection reason is required",
   }),
 });
+
+export const purchaseOrderIdParamSchema = Joi.object({
+  orderId: objectId.required(),
+});
+
+const purchaseOrderItemSchema = Joi.object({
+  sku: Joi.string().trim().max(80).allow("").optional(),
+  productName: Joi.string().trim().min(1).max(300).required(),
+  hsn: Joi.string().trim().max(30).allow("").optional(),
+  pack: Joi.string().trim().max(80).allow("").optional(),
+  orderedQty: Joi.number().min(1).required(),
+  rate: Joi.number().min(0).default(0),
+  mrp: Joi.number().min(0).default(0),
+  gstPercent: Joi.number().min(0).max(100).default(12),
+});
+
+export const createPurchaseOrderSchema = Joi.object({
+  branchId: objectId.allow(null, "").optional(),
+  supplierId: objectId.required(),
+  expectedDelivery: Joi.string().trim().max(30).allow("").optional(),
+  notes: Joi.string().trim().max(1000).allow("").optional(),
+  items: Joi.array().items(purchaseOrderItemSchema).min(1).required(),
+});
+
+export const updatePurchaseOrderSchema = Joi.object({
+  supplierId: objectId.optional(),
+  expectedDelivery: Joi.string().trim().max(30).allow("").optional(),
+  notes: Joi.string().trim().max(1000).allow("").optional(),
+  items: Joi.array().items(purchaseOrderItemSchema).min(1).optional(),
+}).min(1);
+
+export const getPurchaseOrdersQuerySchema = Joi.object({
+  page: Joi.number().integer().min(1).default(1),
+  limit: Joi.number().integer().min(1).max(100).default(20),
+  search: Joi.string().trim().max(100).allow("").optional(),
+  supplierId: objectId.optional(),
+  branchId: Joi.string().trim().allow("all", "", null).optional(),
+  status: Joi.string()
+    .trim()
+    .valid("all", "ALL", "DRAFT", "PENDING", "ACCEPTED", "PARTIAL", "BILLED", "DISPATCHED", "CANCELLED")
+    .optional(),
+});
+
+export const requestPoolIdParamSchema = Joi.object({
+  requestId: objectId.required(),
+});
+
+export const getRequestPoolQuerySchema = Joi.object({
+  page: Joi.number().integer().min(1).default(1),
+  limit: Joi.number().integer().min(1).max(100).default(40),
+  search: Joi.string().trim().max(100).allow("").optional(),
+  supplierId: Joi.string().trim().allow("all", "ALL", "UNASSIGNED", "", null).optional(),
+  branchId: Joi.string().trim().allow("all", "", null).optional(),
+  priority: Joi.string().trim().valid("all", "ALL", "NORMAL", "URGENT").optional(),
+  source: Joi.string().trim().valid("all", "ALL", "MANUAL", "LOW_STOCK", "POS").optional(),
+  status: Joi.string()
+    .trim()
+    .valid("all", "ALL", "OPEN", "PO_DRAFTED", "SENT", "TRANSFER_CREATED", "CANCELLED")
+    .optional(),
+});
+
+export const createRequestPoolItemSchema = Joi.object({
+  branchId: objectId.allow(null, "").optional(),
+  productId: objectId.allow(null, "").optional(),
+  sku: Joi.string().trim().max(80).allow("").optional(),
+  productName: Joi.string().trim().min(1).max(300).required(),
+  pack: Joi.string().trim().max(80).allow("").optional(),
+  hsn: Joi.string().trim().max(30).allow("").optional(),
+  requestedQty: Joi.number().integer().min(1).default(10),
+  rate: Joi.number().min(0).default(0),
+  mrp: Joi.number().min(0).default(0),
+  preferredSupplierId: objectId.allow(null, "").optional(),
+  priority: Joi.string().valid("NORMAL", "URGENT").default("NORMAL"),
+  source: Joi.string().valid("MANUAL", "LOW_STOCK", "POS").default("MANUAL"),
+  notes: Joi.string().trim().max(500).allow("").optional(),
+});
+
+export const updateRequestPoolItemSchema = Joi.object({
+  requestedQty: Joi.number().integer().min(1).optional(),
+  rate: Joi.number().min(0).optional(),
+  pack: Joi.string().trim().max(80).allow("").optional(),
+  preferredSupplierId: objectId.allow(null, "").optional(),
+  priority: Joi.string().valid("NORMAL", "URGENT").optional(),
+  notes: Joi.string().trim().max(500).allow("").optional(),
+  status: Joi.string().valid("CANCELLED").optional(),
+}).min(1);
+
+export const convertRequestPoolSchema = Joi.object({
+  requestIds: Joi.array().items(objectId).min(1).required(),
+  supplierId: objectId.allow(null, "").optional(),
+  sendImmediately: Joi.boolean().default(true),
+  expectedDelivery: Joi.string().trim().max(30).allow("").optional(),
+  notes: Joi.string().trim().max(1000).allow("").optional(),
+});
+
+export const previewRequestPoolTransferSchema = Joi.object({
+  requestIds: Joi.array().items(objectId).min(1).required(),
+  sourceBranchId: objectId.allow(null, "").optional(),
+  fallbackDestinationBranchId: objectId.allow(null, "").optional(),
+  itemQuantities: Joi.object().pattern(objectId, Joi.number().integer().min(1)).optional(),
+});
+
+export const convertRequestPoolTransferSchema = Joi.object({
+  requestIds: Joi.array().items(objectId).min(1).required(),
+  sourceBranchId: objectId.required(),
+  fallbackDestinationBranchId: objectId.allow(null, "").optional(),
+  remarks: Joi.string().trim().max(1000).allow("").optional(),
+  itemQuantities: Joi.object().pattern(objectId, Joi.number().integer().min(1)).optional(),
+  status: Joi.string().valid("DRAFT", "IN_TRANSIT").default("IN_TRANSIT").optional(),
+});

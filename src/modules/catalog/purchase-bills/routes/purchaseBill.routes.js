@@ -13,6 +13,7 @@ import {
   updatePurchaseBill,
   getPurchaseBills,
   getPurchaseBillById,
+  getPurchaseBillTransferRequests,
   ingestPurchaseBill,
   getPurchaseHistory,
   payPurchaseBill,
@@ -22,6 +23,20 @@ import {
   acceptIncomingConsignment,
   rejectIncomingConsignment,
   parsePurchaseBillImport,
+  getPurchaseOrderSuppliers,
+  getPurchaseOrders,
+  createPurchaseOrder,
+  updatePurchaseOrder,
+  sendPurchaseOrder,
+  cancelPurchaseOrder,
+  getRequestPool,
+  createRequestPoolItem,
+  updateRequestPoolItem,
+  deleteRequestPoolItem,
+  importLowStockToPool,
+  convertRequestPoolToPOs,
+  previewRequestPoolTransfer,
+  convertRequestPoolToTransferOrders,
 } from "../controllers/purchaseBill.controller.js";
 import multer from "multer";
 
@@ -33,6 +48,17 @@ import {
   purchaseBillIdParamSchema,
   getPurchaseBillsQuerySchema,
   rejectIncomingConsignmentSchema,
+  createPurchaseOrderSchema,
+  updatePurchaseOrderSchema,
+  getPurchaseOrdersQuerySchema,
+  purchaseOrderIdParamSchema,
+  requestPoolIdParamSchema,
+  getRequestPoolQuerySchema,
+  createRequestPoolItemSchema,
+  updateRequestPoolItemSchema,
+  convertRequestPoolSchema,
+  previewRequestPoolTransferSchema,
+  convertRequestPoolTransferSchema,
 } from "../validations/purchaseBill.validation.js";
 
 const router = Router();
@@ -90,6 +116,75 @@ router.post(
 // Parse purchase bill import (PDF, raw text, or sample invoice)
 router.post("/parse-import", upload.single("file"), parsePurchaseBillImport);
 
+// Purchase Orders (synced directly with SupplierSalesOrder in Supplier Panel)
+router.get("/orders/suppliers", getPurchaseOrderSuppliers);
+router.get(
+  "/orders",
+  validate(getPurchaseOrdersQuerySchema, "query"),
+  getPurchaseOrders
+);
+router.post(
+  "/orders",
+  validate(createPurchaseOrderSchema),
+  createPurchaseOrder
+);
+router.patch(
+  "/orders/:orderId",
+  validate(purchaseOrderIdParamSchema, "params"),
+  validate(updatePurchaseOrderSchema),
+  updatePurchaseOrder
+);
+router.post(
+  "/orders/:orderId/send",
+  validate(purchaseOrderIdParamSchema, "params"),
+  sendPurchaseOrder
+);
+router.patch(
+  "/orders/:orderId/cancel",
+  validate(purchaseOrderIdParamSchema, "params"),
+  cancelPurchaseOrder
+);
+
+// Request Pool (staging shortage/requested items -> create & send Purchase Orders)
+router.get(
+  "/request-pool",
+  validate(getRequestPoolQuerySchema, "query"),
+  getRequestPool
+);
+router.post(
+  "/request-pool",
+  validate(createRequestPoolItemSchema),
+  createRequestPoolItem
+);
+router.post("/request-pool/import-low-stock", importLowStockToPool);
+router.post(
+  "/request-pool/convert-to-po",
+  validate(convertRequestPoolSchema),
+  convertRequestPoolToPOs
+);
+router.post(
+  "/request-pool/preview-transfer",
+  validate(previewRequestPoolTransferSchema),
+  previewRequestPoolTransfer
+);
+router.post(
+  "/request-pool/convert-to-transfer",
+  permissionMiddleware(PERMISSIONS.TRANSFER_ORDER_CREATE),
+  validate(convertRequestPoolTransferSchema),
+  convertRequestPoolToTransferOrders
+);
+router.patch(
+  "/request-pool/:requestId",
+  validate(requestPoolIdParamSchema, "params"),
+  validate(updateRequestPoolItemSchema),
+  updateRequestPoolItem
+);
+router.delete(
+  "/request-pool/:requestId",
+  validate(requestPoolIdParamSchema, "params"),
+  deleteRequestPoolItem
+);
+
 // Get purchase bill by id
 router.get(
   "/:billId",
@@ -102,6 +197,13 @@ router.get(
 router.get(
   "/purchase-history/:productId",
   getPurchaseHistory
+);
+
+// Get linked Request Pool items ready for branch transfer for a purchase bill
+router.get(
+  "/:billId/transfer-requests",
+  validate(purchaseBillIdParamSchema, "params"),
+  getPurchaseBillTransferRequests
 );
 
 // Ingest stock from purchase bill
