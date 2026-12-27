@@ -55,6 +55,7 @@ const expensePaymentSubSchema = new mongoose.Schema(
     shiftId: { type: mongoose.Schema.Types.ObjectId, ref: "Shift", default: null },
     businessDayId: { type: mongoose.Schema.Types.ObjectId, ref: "BusinessDay", default: null },
     cashTransactionId: { type: mongoose.Schema.Types.ObjectId, ref: "CashTransaction", default: null },
+    companyCashTransactionId: { type: mongoose.Schema.Types.ObjectId, ref: "CompanyCashTransaction", default: null },
     bankTransactionId: { type: mongoose.Schema.Types.ObjectId, ref: "BankTransaction", default: null },
     journalVoucherId: { type: mongoose.Schema.Types.ObjectId, ref: "JournalVoucher", default: null },
     journalVoucherNumber: { type: String, default: null },
@@ -208,7 +209,7 @@ const expenseSchema = new mongoose.Schema(
       salaryCycle: { type: String, trim: true, default: "" },
       paymentSplitMode: {
         type: String,
-        enum: ["CASH", "BANK", "SPLIT", null],
+        enum: ["CASH", "COMPANY_CASH", "BANK", "SPLIT", null],
         default: null,
       },
       settlementMode: {

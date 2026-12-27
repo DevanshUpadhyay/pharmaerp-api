@@ -202,8 +202,11 @@ const listSalaries = async (workspaceId, companyId, filters = {}) => {
       totalPaidOut: Math.round((Number(raw.totalPaidOut) || 0) * 100) / 100,
       totalDue: Math.round((Number(raw.totalDue) || 0) * 100) / 100,
       cashPaid:
-        Math.round((Number(channelMap.get(EXPENSE_PAYMENT_SOURCE_TYPE.CASH_COUNTER)) || 0) * 100) /
-        100,
+        Math.round(
+          ((Number(channelMap.get(EXPENSE_PAYMENT_SOURCE_TYPE.CASH_COUNTER)) || 0) +
+            (Number(channelMap.get(EXPENSE_PAYMENT_SOURCE_TYPE.COMPANY_CASH)) || 0)) *
+            100
+        ) / 100,
       bankPaid:
         Math.round((Number(channelMap.get(EXPENSE_PAYMENT_SOURCE_TYPE.BANK_ACCOUNT)) || 0) * 100) /
         100,

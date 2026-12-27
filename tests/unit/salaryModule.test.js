@@ -702,7 +702,7 @@ describe("Direct Pharmacy Salary Module — Cash Denominations, Bank Balance & S
         denominations: [{ denomination: 500, quantity: 10 }],
       },
       fallbackBranchId: branchId,
-      isBusinessLevel: true,
+      isBusinessLevel: false,
     });
 
     expect(prepared.preparedCash.creditAccountId).toEqual(branchCashAccId);

@@ -21,6 +21,16 @@ import {
 } from "../../treasury/cash-management/cash-transactions/constants/cashTransaction.constant.js";
 import BranchCash from "../../treasury/cash-management/branch-cash/models/branchCash.model.js";
 import branchCashRepository from "../../treasury/cash-management/branch-cash/repositories/branchCash.repository.js";
+import CompanyCash from "../../treasury/cash-management/company-cash/models/companyCash.model.js";
+import CompanyCashTransaction from "../../treasury/cash-management/company-cash/models/companyCashTransaction.model.js";
+import companyCashRepository from "../../treasury/cash-management/company-cash/repositories/companyCash.repository.js";
+import companyCashTransactionRepository from "../../treasury/cash-management/company-cash/repositories/companyCashTransaction.repository.js";
+import {
+  COMPANY_CASH_LEDGER_ACTION,
+  COMPANY_CASH_SOURCE_TYPE,
+  COMPANY_CASH_TX_DIRECTION,
+  COMPANY_CASH_TX_STATUS,
+} from "../../treasury/cash-management/company-cash/constants/companyCash.constant.js";
 import { validateDenominationArray } from "../../treasury/cash-management/branch-cash/utils/denomination.util.js";
 import findOrCreateSystemAccount, {
   getCounterCashClearingAccount,
@@ -246,6 +256,57 @@ export const preparePaymentSource = async ({
     throw new ApiError(400, "Payment amount must be greater than zero.");
   }
 
+  if (paymentInput.sourceType === EXPENSE_PAYMENT_SOURCE_TYPE.COMPANY_CASH) {
+    if (!isBusinessLevel) {
+      throw new ApiError(403, "Only Business HQ users can pay using Company Cash.");
+    }
+
+    const companyCash = await CompanyCash.findOne({
+      workspaceId,
+      companyId,
+      isActive: true,
+    }).session(session);
+    if (!companyCash || !companyCash.ledgerAccountId) {
+      throw new ApiError(
+        400,
+        "Company Cash is not initialized for this company. Initialize Company Cash first."
+      );
+    }
+
+    const { denominations: cleanDenoms } = validateDenominationArray(
+      paymentInput.denominations || [],
+      {
+        expectedAmount: payAmount,
+        requireNonEmpty: true,
+        label: "company cash denominations",
+      }
+    );
+
+    await companyCashRepository.validateSufficientDenominations(
+      companyId,
+      cleanDenoms,
+      { session }
+    );
+
+    return {
+      sourceType: EXPENSE_PAYMENT_SOURCE_TYPE.COMPANY_CASH,
+      cashPartition: null,
+      directCashPosting: true,
+      paymentMode: EXPENSE_PAYMENT_MODE.CASH,
+      payAmount,
+      branchId: paymentInput.branchId || fallbackBranchId || null,
+      branchCash: null,
+      companyCash,
+      denominations: cleanDenoms,
+      creditAccountId: companyCash.ledgerAccountId,
+      settlementStatus: null,
+      shiftId: null,
+      businessDayId: null,
+      bankAccount: null,
+      bankAccountSnapshot: null,
+    };
+  }
+
   if (paymentInput.sourceType === EXPENSE_PAYMENT_SOURCE_TYPE.CASH_COUNTER) {
     const partition = paymentInput.cashPartition || EXPENSE_CASH_PARTITION.RUNNING;
     if (partition === EXPENSE_CASH_PARTITION.FROZEN && !isBusinessLevel) {
@@ -464,6 +525,7 @@ export const recordPaymentTreasuryEntry = async ({
   journalVoucher,
   expenseAccountId,
   sourceType,
+  companyCashSourceType = null,
   voucherDate,
   referenceNumber = "",
   chequeNumber = "",
@@ -471,6 +533,76 @@ export const recordPaymentTreasuryEntry = async ({
   note = "",
   session,
 }) => {
+  if (prepared.sourceType === EXPENSE_PAYMENT_SOURCE_TYPE.COMPANY_CASH) {
+    await companyCashRepository.subtractDenominations(
+      companyId,
+      prepared.denominations,
+      userId,
+      { session }
+    );
+
+    const resolvedSourceType =
+      companyCashSourceType ||
+      (sourceType === CASH_SOURCE_TYPE.EXPENSE_PAYMENT
+        ? COMPANY_CASH_SOURCE_TYPE.EXPENSE_PAYMENT
+        : COMPANY_CASH_SOURCE_TYPE.EXPENSE);
+
+    const ledgerAction =
+      resolvedSourceType === COMPANY_CASH_SOURCE_TYPE.SALARY_ADVANCE
+        ? COMPANY_CASH_LEDGER_ACTION.SALARY_ADVANCE
+        : resolvedSourceType === COMPANY_CASH_SOURCE_TYPE.SALARY
+          ? COMPANY_CASH_LEDGER_ACTION.SALARY
+          : COMPANY_CASH_LEDGER_ACTION.EXPENSE;
+
+    const cctNo = await companyCashTransactionRepository.getNextTransactionNumber(
+      companyId,
+      workspaceId,
+      { session }
+    );
+
+    const cct = await companyCashTransactionRepository.createTransaction(
+      {
+        workspaceId,
+        companyId,
+        transactionNumber: cctNo,
+        transactionDate: voucherDate,
+        direction: COMPANY_CASH_TX_DIRECTION.DEBIT,
+        sourceType: resolvedSourceType,
+        sourceId: expense._id,
+        branchId: prepared.branchId || expense.branchId || null,
+        amount: prepared.payAmount,
+        denominations: prepared.denominations,
+        referenceNumber: referenceNumber || expense.expenseNumber,
+        narration: note || `Expense ${expense.expenseNumber}: ${expense.title}`,
+        counterpartyAccountId: expenseAccountId,
+        cashLedgerAccountId: prepared.creditAccountId,
+        journalVoucherId: journalVoucher._id,
+        status: COMPANY_CASH_TX_STATUS.POSTED,
+        createdBy: userId,
+      },
+      { session }
+    );
+
+    await companyCashRepository.pushCashLedgerEntry(
+      companyId,
+      {
+        action: ledgerAction,
+        amount: prepared.payAmount,
+        note: note || `Expense ${expense.expenseNumber}: ${expense.title}`,
+        referenceNumber: cct.transactionNumber,
+        userId,
+        date: voucherDate,
+      },
+      { session }
+    );
+
+    return {
+      cashTransactionId: null,
+      companyCashTransactionId: cct._id,
+      bankTransactionId: null,
+    };
+  }
+
   if (prepared.sourceType === EXPENSE_PAYMENT_SOURCE_TYPE.CASH_COUNTER) {
     const ct = await cashTransactionService.createCashTransaction(
       workspaceId,
@@ -681,17 +813,34 @@ export const prepareSalaryPayments = async ({
     };
   }
 
-  if (paymentSplitMode === "CASH") {
+  if (paymentSplitMode === "CASH" || paymentSplitMode === "COMPANY_CASH") {
     if (!cashPayment) {
-      throw new ApiError(400, "Cash Counter payment details are required for Cash payout.");
+      throw new ApiError(400, "Cash payment details are required for Cash payout.");
     }
+    if (isBusinessLevel && cashPayment.sourceType === EXPENSE_PAYMENT_SOURCE_TYPE.CASH_COUNTER) {
+      throw new ApiError(
+        400,
+        "At Company level, salary cash payments must use Company Cash instead of Branch Cash."
+      );
+    }
+    const resolvedCashSourceType = isBusinessLevel
+      ? EXPENSE_PAYMENT_SOURCE_TYPE.COMPANY_CASH
+      : paymentSplitMode === "COMPANY_CASH" ||
+          cashPayment.sourceType === EXPENSE_PAYMENT_SOURCE_TYPE.COMPANY_CASH
+        ? EXPENSE_PAYMENT_SOURCE_TYPE.COMPANY_CASH
+        : EXPENSE_PAYMENT_SOURCE_TYPE.CASH_COUNTER;
+
     const preparedCash = await preparePaymentSource({
       workspaceId,
       companyId,
       userId,
       paymentInput: {
         ...cashPayment,
-        sourceType: EXPENSE_PAYMENT_SOURCE_TYPE.CASH_COUNTER,
+        sourceType: resolvedCashSourceType,
+        cashPartition:
+          resolvedCashSourceType === EXPENSE_PAYMENT_SOURCE_TYPE.COMPANY_CASH
+            ? null
+            : cashPayment.cashPartition,
         paymentMode: EXPENSE_PAYMENT_MODE.CASH,
         amount: target,
       },
@@ -742,7 +891,9 @@ export const prepareSalaryPayments = async ({
     if (cashAmt <= 0 || bankAmt <= 0) {
       throw new ApiError(
         400,
-        "Split payment requires both Cash Counter and Bank Account amounts greater than zero."
+        isBusinessLevel
+          ? "Split payment requires both Company Cash and Bank Account amounts greater than zero."
+          : "Split payment requires both Cash Counter and Bank Account amounts greater than zero."
       );
     }
     if (Math.abs(round2(cashAmt + bankAmt) - target) > 0.01) {
@@ -754,13 +905,30 @@ export const prepareSalaryPayments = async ({
       );
     }
 
+    if (isBusinessLevel && cashPayment?.sourceType === EXPENSE_PAYMENT_SOURCE_TYPE.CASH_COUNTER) {
+      throw new ApiError(
+        400,
+        "At Company level, salary cash payments must use Company Cash instead of Branch Cash."
+      );
+    }
+
+    const splitCashSourceType = isBusinessLevel
+      ? EXPENSE_PAYMENT_SOURCE_TYPE.COMPANY_CASH
+      : cashPayment?.sourceType === EXPENSE_PAYMENT_SOURCE_TYPE.COMPANY_CASH
+        ? EXPENSE_PAYMENT_SOURCE_TYPE.COMPANY_CASH
+        : EXPENSE_PAYMENT_SOURCE_TYPE.CASH_COUNTER;
+
     const preparedCash = await preparePaymentSource({
       workspaceId,
       companyId,
       userId,
       paymentInput: {
         ...cashPayment,
-        sourceType: EXPENSE_PAYMENT_SOURCE_TYPE.CASH_COUNTER,
+        sourceType: splitCashSourceType,
+        cashPartition:
+          splitCashSourceType === EXPENSE_PAYMENT_SOURCE_TYPE.COMPANY_CASH
+            ? null
+            : cashPayment?.cashPartition,
         paymentMode: EXPENSE_PAYMENT_MODE.CASH,
         amount: cashAmt,
       },
@@ -795,6 +963,8 @@ export const prepareSalaryPayments = async ({
 
   throw new ApiError(400, "Invalid salary payment mode. Use CASH, BANK, or SPLIT.");
 };
+
+export { CompanyCashTransaction };
 
 export default {
   round2,

@@ -12,6 +12,7 @@ export const LEGACY_SALARY_NATURES = [
 
 export const SALARY_PAYMENT_SPLIT_MODE = {
   CASH: "CASH",
+  COMPANY_CASH: "COMPANY_CASH",
   BANK: "BANK",
   SPLIT: "SPLIT",
 };

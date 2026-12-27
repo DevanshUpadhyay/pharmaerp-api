@@ -123,7 +123,11 @@ export const payPurchaseBill = asyncHandler(async (req, res) => {
     req.workspaceId,
     req.companyId,
     req.user._id,
-    req.body
+    req.body,
+    {
+      workLevel: req.workLevel,
+      isBusinessLevel: String(req.workLevel || "").toLowerCase() !== "store",
+    }
   );
 
   return res
@@ -136,7 +140,11 @@ export const bulkPayPurchaseBills = asyncHandler(async (req, res) => {
     req.workspaceId,
     req.companyId,
     req.user._id,
-    req.body
+    req.body,
+    {
+      workLevel: req.workLevel,
+      isBusinessLevel: String(req.workLevel || "").toLowerCase() !== "store",
+    }
   );
 
   return res

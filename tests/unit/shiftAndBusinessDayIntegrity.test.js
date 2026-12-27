@@ -69,8 +69,6 @@ describe("Shift & BusinessDay Integrity (Tasks R6 & R7)", () => {
       cashExpenseCount: 2,
       cashPurchaseTotal: 3000,
       cashPurchaseCount: 1,
-      cashTransferInTotal: 0,
-      cashTransferInCount: 0,
       otherCashInTotal: 250,
       otherCashOutTotal: 100,
     });

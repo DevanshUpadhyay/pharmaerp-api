@@ -2,6 +2,7 @@ import Joi from "joi";
 import {
   EXPENSE_CASH_PARTITION,
   EXPENSE_PAYMENT_MODE,
+  EXPENSE_PAYMENT_SOURCE_TYPE,
   EXPENSE_STATUS,
   EXPENSE_PAYMENT_STATUS,
 } from "../../expenses/constants/expense.constant.js";
@@ -23,8 +24,15 @@ const denominationSchema = Joi.object({
 
 export const cashPaymentSchema = Joi.object({
   amount: Joi.number().positive().max(50000000).optional(),
+  sourceType: Joi.string()
+    .valid(
+      EXPENSE_PAYMENT_SOURCE_TYPE.CASH_COUNTER,
+      EXPENSE_PAYMENT_SOURCE_TYPE.COMPANY_CASH
+    )
+    .optional(),
   cashPartition: Joi.string()
     .valid(...Object.values(EXPENSE_CASH_PARTITION))
+    .allow(null)
     .default(EXPENSE_CASH_PARTITION.RUNNING),
   branchId: objectIdString.optional().allow(null, ""),
   denominations: Joi.array().items(denominationSchema).default([]),

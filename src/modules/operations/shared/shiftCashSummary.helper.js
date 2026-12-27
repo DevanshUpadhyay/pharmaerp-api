@@ -12,7 +12,6 @@ export const DRAWER_TX_SOURCE_TYPES = [
   CASH_SOURCE_TYPE.EXPENSE_PAYMENT,
   CASH_SOURCE_TYPE.PURCHASE_BILL,
   CASH_SOURCE_TYPE.PURCHASE_PAYMENT,
-  CASH_SOURCE_TYPE.CASH_TRANSFER_SLIP,
   CASH_SOURCE_TYPE.DIRECT_CASH,
   CASH_SOURCE_TYPE.LEGACY_UNCLASSIFIED,
 ];
@@ -34,8 +33,6 @@ export const fetchShiftOperationalCashBuckets = async (
       cashExpenseCount: 0,
       cashPurchaseTotal: 0,
       cashPurchaseCount: 0,
-      cashTransferInTotal: 0,
-      cashTransferInCount: 0,
       otherCashInTotal: 0,
       otherCashOutTotal: 0,
     };
@@ -73,8 +70,6 @@ export const fetchShiftOperationalCashBuckets = async (
   let cashExpenseCount = 0;
   let cashPurchaseTotal = 0;
   let cashPurchaseCount = 0;
-  let cashTransferInTotal = 0;
-  let cashTransferInCount = 0;
   let otherCashInTotal = 0;
   let otherCashOutTotal = 0;
 
@@ -100,10 +95,6 @@ export const fetchShiftOperationalCashBuckets = async (
     ) {
       cashPurchaseTotal = round2(cashPurchaseTotal + signedOut);
       cashPurchaseCount += 1;
-    } else if (tx.sourceType === CASH_SOURCE_TYPE.CASH_TRANSFER_SLIP) {
-      const signedIn = isDebit ? -amt : amt;
-      cashTransferInTotal = round2(cashTransferInTotal + signedIn);
-      cashTransferInCount += 1;
     } else if (
       tx.sourceType === CASH_SOURCE_TYPE.DIRECT_CASH ||
       (tx.sourceType === CASH_SOURCE_TYPE.LEGACY_UNCLASSIFIED &&
@@ -124,8 +115,6 @@ export const fetchShiftOperationalCashBuckets = async (
     cashExpenseCount,
     cashPurchaseTotal: Math.max(0, cashPurchaseTotal),
     cashPurchaseCount,
-    cashTransferInTotal: Math.max(0, cashTransferInTotal),
-    cashTransferInCount,
     otherCashInTotal,
     otherCashOutTotal,
   };
@@ -144,7 +133,6 @@ export const computeExpectedDrawerCash = ({
   manualWithdrawals = [],
   cashExpenseTotal = 0,
   cashPurchaseTotal = 0,
-  cashTransferInTotal = 0,
   otherCashInTotal = 0,
   otherCashOutTotal = 0,
 }) => {
@@ -166,7 +154,6 @@ export const computeExpectedDrawerCash = ({
       totalManualWithdrawalsRunning -
       (Number(cashExpenseTotal) || 0) -
       (Number(cashPurchaseTotal) || 0) +
-      (Number(cashTransferInTotal) || 0) +
       (Number(otherCashInTotal) || 0) -
       (Number(otherCashOutTotal) || 0)
   );

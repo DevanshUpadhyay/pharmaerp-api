@@ -36,7 +36,11 @@ const resolveExcludedBranchCashIds = async (workspaceId, companyId, branchId) =>
     isDeleted: false,
     accountCategory: "CASH",
     accountCode: {
-      $nin: ["SYS-COUNTER-CASH", "SYS-CASH-IN-TRANSIT", "SYS-BRANCH-CASH-TRANSIT"],
+      $nin: [
+        "SYS-COUNTER-CASH",
+        "SYS-CASH-IN-TRANSIT",
+        "SYS-COMPANY-CASH-TRANSIT",
+      ],
     },
   };
   if (companyId && mongoose.Types.ObjectId.isValid(companyId)) {

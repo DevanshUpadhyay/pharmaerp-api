@@ -662,7 +662,14 @@ const getCashBook = async (workspaceId, companyId, query = {}) => {
   const accountFilter = {
     workspaceId,
     accountCategory: "CASH",
-    accountCode: { $nin: ["CHEQ_IN_TRANSIT", "SYS-CASH-IN-TRANSIT", "SYS-COUNTER-CASH"] },
+    accountCode: {
+      $nin: [
+        "CHEQ_IN_TRANSIT",
+        "SYS-CASH-IN-TRANSIT",
+        "SYS-COUNTER-CASH",
+        "SYS-COMPANY-CASH-TRANSIT",
+      ],
+    },
     isDeleted: false,
   };
   if (companyId && mongoose.Types.ObjectId.isValid(companyId)) {

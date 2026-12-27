@@ -11,7 +11,8 @@ const SEQUENCE_COLLECTION_TARGETS = {
   EMPLOYEE: { modelName: "Employee", field: "employeeCode", includeDeleted: false },
   EXPENSE_DOC: { modelName: "Expense", field: "expenseNumber", includeDeleted: false },
   SALARY_DOC: { modelName: "Expense", field: "expenseNumber", includeDeleted: false },
-  CSL: { modelName: "CashTransferSlip", field: "slipNumber", includeDeleted: false },
+  CCT: { modelName: "CompanyCashTransaction", field: "transactionNumber", includeDeleted: true },
+  CCS: { modelName: "CompanyCashTransferSlip", field: "slipNumber", includeDeleted: false },
 };
 
 const escapeRegex = (value) => String(value || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

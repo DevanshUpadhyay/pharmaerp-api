@@ -451,16 +451,6 @@ const shiftSchema = new mongoose.Schema(
       default: 0,
       min: 0,
     },
-    cashTransferInTotal: {
-      type: Number,
-      default: 0,
-      min: 0,
-    },
-    cashTransferInCount: {
-      type: Number,
-      default: 0,
-      min: 0,
-    },
     otherCashInTotal: {
       type: Number,
       default: 0,

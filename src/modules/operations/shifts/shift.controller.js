@@ -20,7 +20,6 @@ import { getBusinessDateRange } from "../../../utils/businessDate.js";
 import { getISTDayBounds, getTodayISTString } from "../../../utils/istDate.js";
 import { isShiftForTodayIST, getSessionISTDate } from "../shared/sessionGuard.js";
 import { fetchShiftOperationalCashBuckets } from "../shared/shiftCashSummary.helper.js";
-import cashTransferSlipRepository from "../../finance/treasury/cash-transfer-slips/repositories/cashTransferSlip.repository.js";
 
 export const createShift = asyncHandler(async (req, res, next) => {
   const branchId = req.headers["x-branch-id"] || req.branchId || req.query.branchId || req.body.branchId || null;
@@ -898,7 +897,7 @@ export const getShiftSummary = asyncHandler(async (req, res, next) => {
     }
   }
 
-  // Operational CashTransactions (Cash Expenses, Cash Purchases, Incoming Cash Slips, Other Cash In/Out) — authoritative, NO manualWithdrawals hack
+  // Operational CashTransactions (Cash Expenses, Cash Purchases, Other Cash In/Out) — authoritative, NO manualWithdrawals hack
   const liveBuckets =
     shift.status === "closed"
       ? {
@@ -906,29 +905,12 @@ export const getShiftSummary = asyncHandler(async (req, res, next) => {
           cashExpenseCount: Number(shift.cashExpenseCount) || 0,
           cashPurchaseTotal: Number(shift.cashPurchaseTotal) || 0,
           cashPurchaseCount: Number(shift.cashPurchaseCount) || 0,
-          cashTransferInTotal: Number(shift.cashTransferInTotal) || 0,
-          cashTransferInCount: Number(shift.cashTransferInCount) || 0,
           otherCashInTotal: Number(shift.otherCashInTotal) || 0,
           otherCashOutTotal: Number(shift.otherCashOutTotal) || 0,
         }
       : await fetchShiftOperationalCashBuckets(shift, { endTime: new Date() });
 
-  const [cashTransferInSlips, pendingIncomingSummary] = await Promise.all([
-    cashTransferSlipRepository
-      .findReceivedSlipsForTarget({
-        workspaceId: shift.workspaceId,
-        companyId: shift.companyId,
-        toShiftId: shift._id,
-      })
-      .catch(() => []),
-    shift.status === "open" || shift.status === "closing"
-      ? cashTransferSlipRepository
-          .getPendingIncomingSummary(shift.workspaceId, shift.companyId, shift.branchId)
-          .catch(() => ({ count: 0, totalAmount: 0, slips: [] }))
-      : Promise.resolve({ count: 0, totalAmount: 0, slips: [] }),
-  ]);
-
-  // Authoritative expected cash formula: Opening + Cash Sales + Adv/Credit Cash + Deposits - Withdrawals - Expenses - Purchases + CashTransferIn + Other In - Other Out
+  // Authoritative expected cash formula: Opening + Cash Sales + Adv/Credit Cash + Deposits - Withdrawals - Expenses - Purchases + Other In - Other Out
   const expectedClosingCashAmount =
     Math.round(
       (expectedClosingCashAmount_raw -
@@ -936,7 +918,6 @@ export const getShiftSummary = asyncHandler(async (req, res, next) => {
         totalDeposits -
         liveBuckets.cashExpenseTotal -
         liveBuckets.cashPurchaseTotal +
-        liveBuckets.cashTransferInTotal +
         liveBuckets.otherCashInTotal -
         liveBuckets.otherCashOutTotal) *
         100
@@ -1011,12 +992,6 @@ export const getShiftSummary = asyncHandler(async (req, res, next) => {
     cashExpenseCount: liveBuckets.cashExpenseCount,
     cashPurchaseTotal: liveBuckets.cashPurchaseTotal,
     cashPurchaseCount: liveBuckets.cashPurchaseCount,
-    cashTransferInTotal: liveBuckets.cashTransferInTotal,
-    cashTransferInCount: liveBuckets.cashTransferInCount || cashTransferInSlips.length,
-    cashTransferInSlips,
-    pendingIncomingCashSlips: pendingIncomingSummary.slips || [],
-    pendingIncomingCashCount: pendingIncomingSummary.count || 0,
-    pendingIncomingCashTotal: pendingIncomingSummary.totalAmount || 0,
     otherCashInTotal: liveBuckets.otherCashInTotal,
     otherCashOutTotal: liveBuckets.otherCashOutTotal,
     // Cancelled metrics & breakdown

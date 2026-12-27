@@ -4,6 +4,8 @@ import BankAccount from "../../treasury/bank-management/bank-accounts/models/ban
 import AccountBalance from "../../account-balances/models/accountBalance.model.js";
 import BranchCash from "../../treasury/cash-management/branch-cash/models/branchCash.model.js";
 import BranchCashBalance from "../../treasury/cash-management/branch-cash/models/branchCashBalance.model.js";
+import CompanyCash from "../../treasury/cash-management/company-cash/models/companyCash.model.js";
+import CompanyCashBalance from "../../treasury/cash-management/company-cash/models/companyCashBalance.model.js";
 import { sumDenominations } from "../../treasury/cash-management/branch-cash/utils/denomination.util.js";
 import { BusinessDay } from "../../../operations/business-days/businessDay.model.js";
 import { Shift } from "../../../operations/shifts/shift.model.js";
@@ -190,11 +192,31 @@ const getPaymentSources = async (
     };
   }
 
+  let companyCash = null;
+  if (isBusinessLevel) {
+    const [ccDoc, ccBal] = await Promise.all([
+      CompanyCash.findOne({ workspaceId, companyId: resolvedCompanyId, isActive: true }).lean(),
+      CompanyCashBalance.findOne({ workspaceId, companyId: resolvedCompanyId }).lean(),
+    ]);
+    const sortedDenoms = (ccBal?.denominations || []).sort(
+      (a, b) => b.denomination - a.denomination
+    );
+    companyCash = {
+      isInitialized: Boolean(ccDoc),
+      companyCashId: ccDoc?._id || null,
+      ledgerAccountId: ccDoc?.ledgerAccountId || null,
+      totalBalance: ccBal ? sumDenominations(sortedDenoms) : 0,
+      denominations: sortedDenoms,
+    };
+  }
+
   return {
     bankAccounts,
     cashCounter,
+    companyCash,
     allowedBankModes: EXPENSE_BANK_PAYMENT_MODES,
     allowFrozenVault: Boolean(isBusinessLevel),
+    allowCompanyCash: Boolean(isBusinessLevel),
   };
 };
 

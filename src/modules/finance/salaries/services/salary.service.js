@@ -15,6 +15,7 @@ import journalVoucherService from "../../journal-vouchers/services/journalVouche
 import financialPeriodRepository from "../../financial-periods/repositories/financialPeriod.repository.js";
 import sequenceCounterService from "../../shared/sequenceCounter.service.js";
 import { CASH_SOURCE_TYPE } from "../../treasury/cash-management/cash-transactions/constants/cashTransaction.constant.js";
+import { COMPANY_CASH_SOURCE_TYPE } from "../../treasury/cash-management/company-cash/constants/companyCash.constant.js";
 import { VOUCHER_TYPE } from "../../journal-vouchers/constants/voucherType.constant.js";
 import { VOUCHER_STATUS } from "../../journal-vouchers/constants/voucherStatus.constant.js";
 import {
@@ -352,13 +353,16 @@ const recordSalary = async (workspaceId, user, payload, ctx = {}) => {
 
     for (const prep of preparedPayments.preparedList) {
       const channelText =
-        prep.sourceType === EXPENSE_PAYMENT_SOURCE_TYPE.CASH_COUNTER
-          ? prep.cashPartition === "frozen"
-            ? "Branch Vault"
-            : "Branch Cash"
-          : prep.bankAccountSnapshot?.bankName || prep.bankAccountSnapshot?.accountName || "Bank";
+        prep.sourceType === EXPENSE_PAYMENT_SOURCE_TYPE.COMPANY_CASH
+          ? "Company Cash"
+          : prep.sourceType === EXPENSE_PAYMENT_SOURCE_TYPE.CASH_COUNTER
+            ? prep.cashPartition === "frozen"
+              ? "Branch Vault"
+              : "Branch Cash"
+            : prep.bankAccountSnapshot?.bankName || prep.bankAccountSnapshot?.accountName || "Bank";
       const srcInput =
-        prep.sourceType === EXPENSE_PAYMENT_SOURCE_TYPE.CASH_COUNTER
+        prep.sourceType === EXPENSE_PAYMENT_SOURCE_TYPE.CASH_COUNTER ||
+        prep.sourceType === EXPENSE_PAYMENT_SOURCE_TYPE.COMPANY_CASH
           ? payload.cashPayment || {}
           : payload.bankPayment || {};
       const refText = srcInput.referenceNumber || srcInput.chequeNumber || "";
@@ -480,7 +484,8 @@ const recordSalary = async (workspaceId, user, payload, ctx = {}) => {
 
     for (const prep of preparedPayments.preparedList) {
       const srcInput =
-        prep.sourceType === EXPENSE_PAYMENT_SOURCE_TYPE.CASH_COUNTER
+        prep.sourceType === EXPENSE_PAYMENT_SOURCE_TYPE.CASH_COUNTER ||
+        prep.sourceType === EXPENSE_PAYMENT_SOURCE_TYPE.COMPANY_CASH
           ? payload.cashPayment || {}
           : payload.bankPayment || {};
 
@@ -493,6 +498,10 @@ const recordSalary = async (workspaceId, user, payload, ctx = {}) => {
         journalVoucher: jv,
         expenseAccountId: empLedgerId,
         sourceType: CASH_SOURCE_TYPE.EXPENSE,
+        companyCashSourceType:
+          paymentNature === SALARY_PAYMENT_NATURE.ADVANCE
+            ? COMPANY_CASH_SOURCE_TYPE.SALARY_ADVANCE
+            : COMPANY_CASH_SOURCE_TYPE.SALARY,
         voucherDate: expenseDate,
         referenceNumber: srcInput.referenceNumber || expenseNumber,
         chequeNumber: srcInput.chequeNumber || "",
@@ -516,8 +525,9 @@ const recordSalary = async (workspaceId, user, payload, ctx = {}) => {
         chequeNumber: srcInput.chequeNumber || "",
         chequeDate: srcInput.chequeDate || null,
         note: srcInput.note || "",
-        cashTransactionId: treasuryIds.cashTransactionId,
-        bankTransactionId: treasuryIds.bankTransactionId,
+        cashTransactionId: treasuryIds.cashTransactionId || null,
+        companyCashTransactionId: treasuryIds.companyCashTransactionId || null,
+        bankTransactionId: treasuryIds.bankTransactionId || null,
         shiftId: prep.shiftId,
         businessDayId: prep.businessDayId,
         journalVoucherId: jv._id,

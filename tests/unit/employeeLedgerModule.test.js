@@ -46,6 +46,8 @@ import expensePaymentSourceService from "../../src/modules/finance/expenses/serv
 import BankAccount from "../../src/modules/finance/treasury/bank-management/bank-accounts/models/bankAccount.model.js";
 import BranchCash from "../../src/modules/finance/treasury/cash-management/branch-cash/models/branchCash.model.js";
 import BranchCashBalance from "../../src/modules/finance/treasury/cash-management/branch-cash/models/branchCashBalance.model.js";
+import CompanyCash from "../../src/modules/finance/treasury/cash-management/company-cash/models/companyCash.model.js";
+import CompanyCashBalance from "../../src/modules/finance/treasury/cash-management/company-cash/models/companyCashBalance.model.js";
 import { BusinessDay } from "../../src/modules/operations/business-days/businessDay.model.js";
 import { Shift } from "../../src/modules/operations/shifts/shift.model.js";
 import { createSalarySchema } from "../../src/modules/finance/salaries/validations/salary.validation.js";
@@ -1686,6 +1688,12 @@ describe("Employee Personal Ledger — HTTP Route Registration (Approach 1)", ()
     });
     jest.spyOn(Shift, "findOne").mockReturnValue({
       select: () => ({ lean: jest.fn().mockResolvedValue(null) }),
+    });
+    jest.spyOn(CompanyCash, "findOne").mockReturnValue({
+      lean: jest.fn().mockResolvedValue(null),
+    });
+    jest.spyOn(CompanyCashBalance, "findOne").mockReturnValue({
+      lean: jest.fn().mockResolvedValue(null),
     });
 
     const directResult = await expensePaymentSourceService.getPaymentSources(

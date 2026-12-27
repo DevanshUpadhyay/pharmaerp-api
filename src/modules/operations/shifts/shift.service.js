@@ -690,7 +690,6 @@ const closeShiftInternal = async (
     manualWithdrawals: shift.manualWithdrawals,
     cashExpenseTotal: opBuckets.cashExpenseTotal,
     cashPurchaseTotal: opBuckets.cashPurchaseTotal,
-    cashTransferInTotal: opBuckets.cashTransferInTotal,
     otherCashInTotal: opBuckets.otherCashInTotal,
     otherCashOutTotal: opBuckets.otherCashOutTotal,
   });
@@ -699,8 +698,6 @@ const closeShiftInternal = async (
   shift.cashExpenseCount = opBuckets.cashExpenseCount;
   shift.cashPurchaseTotal = opBuckets.cashPurchaseTotal;
   shift.cashPurchaseCount = opBuckets.cashPurchaseCount;
-  shift.cashTransferInTotal = opBuckets.cashTransferInTotal;
-  shift.cashTransferInCount = opBuckets.cashTransferInCount;
   shift.otherCashInTotal = opBuckets.otherCashInTotal;
   shift.otherCashOutTotal = opBuckets.otherCashOutTotal;
 

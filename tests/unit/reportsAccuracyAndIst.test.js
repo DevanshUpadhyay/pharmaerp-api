@@ -30,7 +30,7 @@ describe("Reports Accuracy, IST Bounds & Branch Isolation (Task R10)", () => {
     expect(isoFilter.$lte.toISOString()).toBe(explicit);
   });
 
-  it("getCashBook excludes CHEQ_IN_TRANSIT, SYS-CASH-IN-TRANSIT, SYS-COUNTER-CASH", async () => {
+  it("getCashBook excludes CHEQ_IN_TRANSIT, SYS-CASH-IN-TRANSIT, SYS-COUNTER-CASH, SYS-COMPANY-CASH-TRANSIT", async () => {
     const accSpy = jest.spyOn(Account, "find").mockReturnValue({
       select: jest.fn().mockReturnValue({
         lean: jest.fn().mockResolvedValue([]),
@@ -42,7 +42,14 @@ describe("Reports Accuracy, IST Bounds & Branch Isolation (Task R10)", () => {
     expect(accSpy).toHaveBeenCalledWith(
       expect.objectContaining({
         accountCategory: "CASH",
-        accountCode: { $nin: ["CHEQ_IN_TRANSIT", "SYS-CASH-IN-TRANSIT", "SYS-COUNTER-CASH"] },
+        accountCode: {
+          $nin: [
+            "CHEQ_IN_TRANSIT",
+            "SYS-CASH-IN-TRANSIT",
+            "SYS-COUNTER-CASH",
+            "SYS-COMPANY-CASH-TRANSIT",
+          ],
+        },
       })
     );
   });

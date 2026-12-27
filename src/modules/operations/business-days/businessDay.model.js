@@ -201,8 +201,6 @@ const businessDaySchema = new mongoose.Schema(
     cashExpenseCount: { type: Number, default: 0 },
     cashPurchaseTotal: { type: Number, default: 0 },
     cashPurchaseCount: { type: Number, default: 0 },
-    cashTransferInTotal: { type: Number, default: 0 },
-    cashTransferInCount: { type: Number, default: 0 },
     otherCashInTotal: { type: Number, default: 0 },
     otherCashOutTotal: { type: Number, default: 0 },
     /** Per-shift cash breakdown — populated when Business Day is closed. */
@@ -218,7 +216,6 @@ const businessDaySchema = new mongoose.Schema(
         returnCash:    { type: Number, default: 0 },
         cashExpenses:  { type: Number, default: 0 },
         cashPurchases: { type: Number, default: 0 },
-        cashTransferIn: { type: Number, default: 0 },
         deposits:      { type: Number, default: 0 },
         withdrawals:   { type: Number, default: 0 },
         frozenAtClose: { type: Number, default: 0 },

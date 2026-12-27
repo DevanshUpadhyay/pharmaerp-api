@@ -22,7 +22,6 @@ import {
 import { getISTDayBounds, getTodayISTString } from "../../../utils/istDate.js";
 import { getSessionISTDate, isBusinessDayForTodayIST } from "../shared/sessionGuard.js";
 import { fetchShiftOperationalCashBuckets } from "../shared/shiftCashSummary.helper.js";
-import cashTransferSlipRepository from "../../finance/treasury/cash-transfer-slips/repositories/cashTransferSlip.repository.js";
 
 // ── Shared helpers (reused from shift summary logic) ─────────────────────────
 
@@ -199,8 +198,6 @@ const calculateShiftSummary = async (shift) => {
           cashExpenseCount: Number(shift.cashExpenseCount) || 0,
           cashPurchaseTotal: Number(shift.cashPurchaseTotal) || 0,
           cashPurchaseCount: Number(shift.cashPurchaseCount) || 0,
-          cashTransferInTotal: Number(shift.cashTransferInTotal) || 0,
-          cashTransferInCount: Number(shift.cashTransferInCount) || 0,
           otherCashInTotal: Number(shift.otherCashInTotal) || 0,
           otherCashOutTotal: Number(shift.otherCashOutTotal) || 0,
         }
@@ -209,8 +206,6 @@ const calculateShiftSummary = async (shift) => {
           cashExpenseCount: 0,
           cashPurchaseTotal: 0,
           cashPurchaseCount: 0,
-          cashTransferInTotal: 0,
-          cashTransferInCount: 0,
           otherCashInTotal: 0,
           otherCashOutTotal: 0,
         }));
@@ -225,7 +220,6 @@ const calculateShiftSummary = async (shift) => {
             shiftDeposits -
             buckets.cashExpenseTotal -
             buckets.cashPurchaseTotal +
-            buckets.cashTransferInTotal +
             buckets.otherCashInTotal -
             buckets.otherCashOutTotal) *
             100,
@@ -240,8 +234,6 @@ const calculateShiftSummary = async (shift) => {
     cashExpenseCount: buckets.cashExpenseCount,
     cashPurchaseTotal: buckets.cashPurchaseTotal,
     cashPurchaseCount: buckets.cashPurchaseCount,
-    cashTransferInTotal: buckets.cashTransferInTotal,
-    cashTransferInCount: buckets.cashTransferInCount,
     otherCashInTotal: buckets.otherCashInTotal,
     otherCashOutTotal: buckets.otherCashOutTotal,
     invoiceCount,
@@ -704,14 +696,6 @@ export const getBusinessDaySummary = asyncHandler(async (req, res, next) => {
     (s, x) => s + (Number(x.cashPurchaseCount) || 0),
     0,
   );
-  const aggCashTransferInTotal = shiftSummaries.reduce(
-    (s, x) => s + (Number(x.cashTransferInTotal) || 0),
-    0,
-  );
-  const aggCashTransferInCount = shiftSummaries.reduce(
-    (s, x) => s + (Number(x.cashTransferInCount) || 0),
-    0,
-  );
   const aggOtherCashInTotal = shiftSummaries.reduce(
     (s, x) => s + (Number(x.otherCashInTotal) || 0),
     0,
@@ -721,39 +705,10 @@ export const getBusinessDaySummary = asyncHandler(async (req, res, next) => {
     0,
   );
 
-  const [cashTransferInSlips, pendingIncomingSummary] = await Promise.all([
-    cashTransferSlipRepository
-      .findReceivedSlipsForTarget({
-        workspaceId: businessDay.workspaceId,
-        companyId: businessDay.companyId,
-        toBusinessDayId: businessDay._id,
-      })
-      .catch(() => []),
-    (businessDay.status === "open" || businessDay.status === "closing") && branchId
-      ? cashTransferSlipRepository
-          .getPendingIncomingSummary(businessDay.workspaceId, businessDay.companyId, branchId)
-          .catch(() => ({ count: 0, totalAmount: 0, slips: [] }))
-      : Promise.resolve({ count: 0, totalAmount: 0, slips: [] }),
-  ]);
-
   const cashExpenseTotal = Number(businessDay.cashExpenseTotal || aggCashExpenseTotal || 0);
   const cashExpenseCount = Number(businessDay.cashExpenseCount || aggCashExpenseCount || 0);
   const cashPurchaseTotal = Number(businessDay.cashPurchaseTotal || aggCashPurchaseTotal || 0);
   const cashPurchaseCount = Number(businessDay.cashPurchaseCount || aggCashPurchaseCount || 0);
-  const cashTransferInTotal =
-    Math.round(
-      Number(
-        businessDay.status === "closed"
-          ? (businessDay.cashTransferInTotal ?? aggCashTransferInTotal)
-          : (aggCashTransferInTotal || businessDay.cashTransferInTotal || 0),
-      ) * 100,
-    ) / 100;
-  const cashTransferInCount =
-    Number(
-      businessDay.status === "closed"
-        ? (businessDay.cashTransferInCount ?? aggCashTransferInCount)
-        : (aggCashTransferInCount || businessDay.cashTransferInCount || 0),
-    ) || cashTransferInSlips.length;
   const otherCashInTotal = Number(businessDay.otherCashInTotal || aggOtherCashInTotal || 0);
   const otherCashOutTotal = Number(businessDay.otherCashOutTotal || aggOtherCashOutTotal || 0);
 
@@ -772,7 +727,6 @@ export const getBusinessDaySummary = asyncHandler(async (req, res, next) => {
           totalFundWithdrawals -
           cashExpenseTotal -
           cashPurchaseTotal +
-          cashTransferInTotal +
           otherCashInTotal -
           otherCashOutTotal) *
           100,
@@ -813,12 +767,6 @@ export const getBusinessDaySummary = asyncHandler(async (req, res, next) => {
     bankSlips,
     totalBankSlipsAmount,
     bankSlipsCount: bankSlips.length,
-    cashTransferInTotal,
-    cashTransferInCount,
-    cashTransferInSlips,
-    pendingIncomingCashSlips: pendingIncomingSummary.slips || [],
-    pendingIncomingCashCount: pendingIncomingSummary.count || 0,
-    pendingIncomingCashTotal: pendingIncomingSummary.totalAmount || 0,
     cashExpenseTotal,
     cashExpenseCount,
     cashPurchaseTotal,

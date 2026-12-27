@@ -10,6 +10,12 @@ import { VOUCHER_TYPE } from "../../journal-vouchers/constants/voucherType.const
 import { VOUCHER_STATUS } from "../../journal-vouchers/constants/voucherStatus.constant.js";
 import cashTransactionService from "../../treasury/cash-management/cash-transactions/services/cashTransaction.service.js";
 import { CASH_SOURCE_TYPE } from "../../treasury/cash-management/cash-transactions/constants/cashTransaction.constant.js";
+import CompanyCashTransaction from "../../treasury/cash-management/company-cash/models/companyCashTransaction.model.js";
+import companyCashRepository from "../../treasury/cash-management/company-cash/repositories/companyCash.repository.js";
+import {
+  COMPANY_CASH_LEDGER_ACTION,
+  COMPANY_CASH_TX_STATUS,
+} from "../../treasury/cash-management/company-cash/constants/companyCash.constant.js";
 import BankTransaction from "../../treasury/bank-management/bank-transactions/models/bankTransaction.model.js";
 import { BANK_TRANSACTION_STATUS } from "../../treasury/bank-management/bank-transactions/constants/bankTransaction.constant.js";
 import sequenceCounterService from "../../shared/sequenceCounter.service.js";
@@ -439,8 +445,9 @@ const createExpense = async (
           note: payload.initialPayment.note || "",
           shiftId: preparedPayment.shiftId,
           businessDayId: preparedPayment.businessDayId,
-          cashTransactionId: treasuryIds.cashTransactionId,
-          bankTransactionId: treasuryIds.bankTransactionId,
+          cashTransactionId: treasuryIds.cashTransactionId || null,
+          companyCashTransactionId: treasuryIds.companyCashTransactionId || null,
+          bankTransactionId: treasuryIds.bankTransactionId || null,
           journalVoucherId: jv._id,
           journalVoucherNumber: jv.voucherNumber,
           status: EXPENSE_PAYMENT_RECORD_STATUS.POSTED,
@@ -617,8 +624,9 @@ const postDraftExpense = async (
         note: payload.initialPayment.note || "",
         shiftId: preparedPayment.shiftId,
         businessDayId: preparedPayment.businessDayId,
-        cashTransactionId: treasuryIds.cashTransactionId,
-        bankTransactionId: treasuryIds.bankTransactionId,
+        cashTransactionId: treasuryIds.cashTransactionId || null,
+        companyCashTransactionId: treasuryIds.companyCashTransactionId || null,
+        bankTransactionId: treasuryIds.bankTransactionId || null,
         journalVoucherId: jv._id,
         journalVoucherNumber: jv.voucherNumber,
         status: EXPENSE_PAYMENT_RECORD_STATUS.POSTED,
@@ -925,8 +933,9 @@ const payExpense = async (
       note: paymentInput.note || "",
       shiftId: prepared.shiftId,
       businessDayId: prepared.businessDayId,
-      cashTransactionId: treasuryIds.cashTransactionId,
-      bankTransactionId: treasuryIds.bankTransactionId,
+      cashTransactionId: treasuryIds.cashTransactionId || null,
+      companyCashTransactionId: treasuryIds.companyCashTransactionId || null,
+      bankTransactionId: treasuryIds.bankTransactionId || null,
       journalVoucherId: jv._id,
       journalVoucherNumber: jv.voucherNumber,
       status: EXPENSE_PAYMENT_RECORD_STATUS.POSTED,
@@ -1015,6 +1024,41 @@ const cancelExpense = async (
             actor.id,
             { reason },
             { session, allowParentCancel: true, skipJournalCancel: true }
+          );
+        }
+
+        if (p.companyCashTransactionId) {
+          if (Array.isArray(p.denominations) && p.denominations.length > 0) {
+            await companyCashRepository.addDenominations(
+              companyId,
+              p.denominations,
+              actor.id,
+              { session }
+            );
+          }
+          await CompanyCashTransaction.updateOne(
+            { _id: p.companyCashTransactionId, companyId, workspaceId },
+            {
+              $set: {
+                status: COMPANY_CASH_TX_STATUS.CANCELLED,
+                cancelledAt: new Date(),
+                cancelledBy: actor.id,
+                cancellationReason: reason,
+              },
+            },
+            { session }
+          );
+          await companyCashRepository.pushCashLedgerEntry(
+            companyId,
+            {
+              action: COMPANY_CASH_LEDGER_ACTION.REVERSAL,
+              amount: p.amount,
+              note: `Cancelled ${expense.expenseNumber}: ${reason}`,
+              referenceNumber: expense.expenseNumber,
+              userId: actor.id,
+              date: new Date(),
+            },
+            { session }
           );
         }
 
